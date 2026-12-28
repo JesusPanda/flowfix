@@ -1,0 +1,26 @@
+{
+  "name": "flowfix",
+  "version": "0.1.0",
+  "description": "Local, context-aware typo and real-word auto-correction for Obsidian.",
+  "private": true,
+  "main": "main.js",
+  "scripts": {
+    "dev": "node esbuild.config.mjs",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && node esbuild.config.mjs production",
+    "test": "vitest run"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.43.13",
+    "@types/node": "^24.19.5",
+    "esbuild": "^0.28.2",
+    "jsdom": "^31.3.0",
+    "obsidian": "^1.16.0",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}

@@ -1,0 +1,41 @@
+# FlowFix for Obsidian
+
+Fixes typos and wrong words as you type, using the FlowFix daemon on your own computer. Desktop only, Obsidian 1.13 or later.
+
+## Install
+
+```sh
+npm install
+npm run build
+```
+
+Copy `main.js`, `manifest.json` and `styles.css` to `<vault>/.obsidian/plugins/flowfix/`, then turn on FlowFix under
+**Settings → Community plugins**. Start the daemon first or later; the plugin connects by itself.
+
+## Use
+
+- Finish a word with Space or punctuation and it is checked. Up to three earlier words are checked again as you go on.
+- Press **Backspace** right after a fix to get your word back. FlowFix will not change it again.
+- **Ctrl/Cmd+Z**, the **Undo last fix** command, and hovering over a fixed word also undo.
+- The status bar shows the connection, model, latency and number of fixes. Click it to turn FlowFix on or off.
+
+It never changes code, math, frontmatter, links, tags, HTML, numbers, full names, pasted text, or text you typed earlier.
+
+## Develop
+
+| Command | |
+|---|---|
+| `npm run dev` | Rebuild on change |
+| `npm test` | Unit and integration tests |
+| `npm run typecheck` | Types only |
+
+| File | Role |
+|---|---|
+| `src/editor.ts` | CodeMirror extension: triggers, applying fixes, undo |
+| `src/markdown.ts`, `src/words.ts` | What must not be touched |
+| `src/window.ts` | What is sent to the daemon |
+| `src/typing.ts` | Tracks what was just typed; learns from Backspace |
+| `src/fixes.ts` | Applied fixes, highlights and document versions |
+| `src/client.ts` | HTTP client with timeouts, backoff and an offline queue |
+
+The daemon API is in [`../docs/protocol.md`](../docs/protocol.md).

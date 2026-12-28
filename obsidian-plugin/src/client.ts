@@ -1,0 +1,189 @@
+import type { Daemon } from "./editor";
+import type {
+  BatchRequest,
+  BatchResponse,
+  CorrectRequest,
+  CorrectResponse,
+  Feedback,
+  HealthResponse,
+  VaultVocab,
+} from "./protocol";
+
+export type DaemonState = "connecting" | "online" | "loading" | "offline";
+
+export interface HttpResult {
+  status: number;
+  json: unknown;
+}
+
+/** Injected so tests can use Node's fetch and the plugin can use Obsidian's `requestUrl`. Rejects if unreachable. */
+export type Transport = (method: "GET" | "POST", url: string, body?: string) => Promise<HttpResult>;
+
+const CORRECTION_TIMEOUT_MS = 1500;
+const SLOW_TIMEOUT_MS = 10_000;
+const MAX_IN_FLIGHT = 3;
+const ONLINE_POLL_MS = 30_000;
+const MIN_BACKOFF_MS = 2_000;
+const MAX_BACKOFF_MS = 30_000;
+const MAX_QUEUED_FEEDBACK = 100;
+
+export class DaemonClient implements Daemon {
+  state: DaemonState = "connecting";
+  health: HealthResponse | null = null;
+  /** Smoothed round trip of correction requests, in milliseconds. */
+  latencyMs: number | null = null;
+
+  private inFlight = 0;
+  private backoff = MIN_BACKOFF_MS;
+  private pollTimer: ReturnType<typeof setTimeout> | undefined;
+  private queue: Feedback[] = [];
+  private flushing = false;
+  private stopped = false;
+
+  constructor(
+    private readonly transport: Transport,
+    private readonly baseUrl: () => string,
+    private readonly onChange: () => void,
+    /** The daemon is ready and may have an empty memory: first contact, reconnect or restart. */
+    private readonly onReady: () => void,
+  ) {}
+
+  get available(): boolean {
+    return this.state === "online";
+  }
+
+  start(): void {
+    this.stopped = false;
+    void this.poll();
+  }
+
+  stop(): void {
+    this.stopped = true;
+    clearTimeout(this.pollTimer);
+  }
+
+  /** Forget what we know about the daemon, for example after the address changed. */
+  async reconnect(): Promise<HealthResponse | null> {
+    this.health = null;
+    this.latencyMs = null;
+    this.backoff = MIN_BACKOFF_MS;
+    this.setState("connecting");
+    await this.poll();
+    return this.health;
+  }
+
+  correct(request: CorrectRequest): Promise<CorrectResponse | null> {
+    return this.correction<CorrectResponse>("/correct", request, (r) => typeof r.action === "string");
+  }
+
+  correctBatch(request: BatchRequest): Promise<BatchResponse | null> {
+    return this.correction<BatchResponse>("/correct-batch", request, (r) => Array.isArray(r.results));
+  }
+
+  feedback(item: Feedback): void {
+    this.queue.push(item);
+    if (this.queue.length > MAX_QUEUED_FEEDBACK) this.queue.shift();
+    void this.flushFeedback();
+  }
+
+  async syncVocab(vocab: VaultVocab): Promise<boolean> {
+    if (!this.available) return false;
+    try {
+      return (await this.send("POST", "/vault-vocab", vocab, SLOW_TIMEOUT_MS)).status === 200;
+    } catch {
+      return false;
+    }
+  }
+
+  private async correction<T>(path: string, body: unknown, valid: (reply: T) => boolean): Promise<T | null> {
+    // A slow daemon must not build up a backlog of answers nobody can use.
+    if (!this.available || this.inFlight >= MAX_IN_FLIGHT) return null;
+    this.inFlight++;
+    const started = performance.now();
+    try {
+      const { status, json } = await this.send("POST", path, body, CORRECTION_TIMEOUT_MS);
+      if (status === 503) this.setState("loading");
+      if (status !== 200 || !json || !valid(json as T)) return null;
+      const elapsed = performance.now() - started;
+      this.latencyMs = this.latencyMs === null ? elapsed : this.latencyMs * 0.8 + elapsed * 0.2;
+      this.onChange();
+      return json as T;
+    } catch (error) {
+      if (!(error instanceof TimeoutError)) this.goOffline();
+      return null;
+    } finally {
+      this.inFlight--;
+    }
+  }
+
+  private async flushFeedback(): Promise<void> {
+    if (this.flushing) return;
+    this.flushing = true;
+    try {
+      while (this.available && this.queue.length) {
+        const item = this.queue[0]!;
+        const { status } = await this.send("POST", "/feedback", item, SLOW_TIMEOUT_MS);
+        // Keep it for later on a server fault. Drop it if the daemon says it is malformed.
+        if (status >= 500) break;
+        if (this.queue[0] === item) this.queue.shift();
+      }
+    } catch {
+      // Still queued. The next successful health check retries.
+    } finally {
+      this.flushing = false;
+    }
+  }
+
+  private async poll(): Promise<void> {
+    clearTimeout(this.pollTimer);
+    const url = this.baseUrl();
+    let health: HealthResponse | null = null;
+    try {
+      const { status, json } = await this.send("GET", "/health", undefined, SLOW_TIMEOUT_MS);
+      if (status === 200 && json && typeof (json as HealthResponse).ready === "boolean") health = json as HealthResponse;
+    } catch {
+      // Not running. That is a normal state, not an error to report.
+    }
+    // The address changed while we waited, and that change started its own poll.
+    if (this.stopped || url !== this.baseUrl()) return;
+
+    if (!health) this.goOffline();
+    else {
+      const restarted = this.health?.instance_id !== health.instance_id;
+      const wasOnline = this.available;
+      this.health = health;
+      this.backoff = MIN_BACKOFF_MS;
+      this.setState(health.ready ? "online" : "loading");
+      if (health.ready && (!wasOnline || restarted)) this.onReady();
+      if (health.ready) void this.flushFeedback();
+      this.schedule(health.ready ? ONLINE_POLL_MS : MIN_BACKOFF_MS);
+    }
+  }
+
+  private goOffline(): void {
+    this.setState("offline");
+    this.schedule(this.backoff);
+    this.backoff = Math.min(this.backoff * 2, MAX_BACKOFF_MS);
+  }
+
+  private schedule(delay: number): void {
+    clearTimeout(this.pollTimer);
+    if (!this.stopped) this.pollTimer = setTimeout(() => void this.poll(), delay);
+  }
+
+  private setState(state: DaemonState): void {
+    this.state = state;
+    this.onChange();
+  }
+
+  private send(method: "GET" | "POST", path: string, body: unknown, timeout: number): Promise<HttpResult> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new TimeoutError()), timeout);
+      this.transport(method, this.baseUrl() + path, body === undefined ? undefined : JSON.stringify(body))
+        .then(resolve, reject)
+        .finally(() => clearTimeout(timer));
+    });
+  }
+}
+
+class TimeoutError extends Error {}
