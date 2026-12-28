@@ -89,17 +89,17 @@ export class FlowFixSettingTab extends PluginSettingTab {
         heading: "Updates",
         items: [
           {
-            name: "Auto-update plugin UI",
-            desc: "Installs small UI/plugin updates automatically without re-downloading models.",
+            name: "Auto-update software",
+            desc: "Installs software updates automatically without re-downloading models.",
             control: { type: "toggle", key: "autoUpdateUI" },
           },
           {
-            name: "Auto-update models",
+            name: "Auto-update model",
             desc: "Automatically downloads new model releases for your active tier.",
             control: { type: "toggle", key: "autoUpdateModel" },
           },
-          { name: "Plugin UI", render: (setting) => this.renderUpdate(setting, "ui", "Update UI") },
-          { name: "Model pack", render: (setting) => this.renderUpdate(setting, "models", "Update model") },
+          { name: "Software", render: (setting) => this.renderUpdate(setting, "ui", "Update software") },
+          { name: "Model", render: (setting) => this.renderUpdate(setting, "models", "Update model") },
           { name: "Check for updates", render: (setting) => this.renderCheck(setting) },
         ],
       },

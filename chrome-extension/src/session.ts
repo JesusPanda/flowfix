@@ -94,8 +94,10 @@ export class FieldSession {
 
   private readonly run = new TypingRun();
   private readonly learner = new BackspaceLearner();
-  /** Words the user settled by hand: undone fixes and retyped words. */
+  /** Words the user explicitly kept (rejected FlowFix fixes or confirmed valid retyped words). */
   private settled: TextRange[] = [];
+  /** Words the user backspaced and retyped: still fix if misspelled, leave alone if valid. */
+  private retyped: TextRange[] = [];
   private fixes: Fix[] = [];
   /** Fixes that Backspace would undo right now, in document order. */
   private armed: number[] = [];
@@ -206,10 +208,10 @@ export class FieldSession {
     } else if (intent?.byUser && TYPED.test(intent.type) && change.text) this.onTyped(before, change, intent);
     else if (intent?.byUser && intent.type.startsWith("delete") && !change.text) {
       if (DELETED_BACKWARD.test(intent.type)) {
-        const typed = (a: number, b: number): boolean => this.run.active && a >= this.run.from && b <= this.run.to;
+        const typed = (a: number, b: number): boolean => this.run.wasTyped(a, b);
         this.learner.onDelete(before, change.from, change.to, typed);
       } else this.learner.cancel();
-      this.run.delete(change.from, change.to);
+      this.run.delete(change.from, change.to, this.doc);
     } else this.onForeignChange(change);
   }
 
@@ -217,6 +219,7 @@ export class FieldSession {
   private follow(change: Change): void {
     const moved = <T extends TextRange>(r: T): T => ({ ...r, from: mapPos(r.from, change, 1), to: mapPos(r.to, change, -1) });
     this.settled = this.settled.map(moved).filter((r) => r.to > r.from);
+    this.retyped = this.retyped.map(moved).filter((r) => r.to > r.from);
     this.fixes = this.fixes
       .map(moved)
       // Once the user edits the word it is theirs, and there is nothing left to undo.
@@ -255,8 +258,8 @@ export class FieldSession {
   }
 
   private onRetyped(pair: LearnedPair): void {
-    // Whatever they settled on, they chose it.
-    this.settle(pair);
+    // Allow non-word fixes if the retyped word is still misspelled, but never swap a valid real word.
+    this.markRetyped(pair);
     if (!this.host.settings.enabled || !isLearnable(pair.before, pair.after)) return;
     const line = this.doc.lineAt(pair.from);
     const inline = inlineProtectedRanges(line.text);
@@ -282,6 +285,11 @@ export class FieldSession {
     if (this.settled.length > 200) this.settled.shift();
   }
 
+  private markRetyped({ from, to }: TextRange): void {
+    this.retyped.push({ from, to });
+    if (this.retyped.length > 200) this.retyped.shift();
+  }
+
   // ---- Asking the daemon. Always off the keystroke path. ----
 
   private scheduleCheck(lineEnd: number | null): void {
@@ -295,7 +303,8 @@ export class FieldSession {
       if (!this.needsRetry || !this.canCheck()) return;
       this.needsRetry = false;
       this.generation++;
-      void this.checkTrailing(this.cursor!, this.host.settings.delayedWords + 1, 0, "delayed");
+      const catchup = Math.min(8, this.host.settings.delayedWords + 5);
+      void this.checkTrailing(this.cursor!, catchup, 0, "delayed");
     }, IDLE_RETRY_MS);
   }
 
@@ -319,12 +328,15 @@ export class FieldSession {
       protectProperNames: settings.protectProperNames,
       fixObviousNameTypos: settings.fixObviousNameTypos,
       isBlocked: (word) =>
-        !this.run.covers(word.from, word.to, this.doc) ||
+        this.run.coverage(word.from, word.to, this.doc) === "none" ||
         overlaps(this.settled, word.from, word.to) ||
         // Never re-judge our own output, or two passes could flip a word back and forth.
         overlaps(this.fixes, word.from, word.to) ||
         memory.blocksWord(word.text) ||
         this.field.isProtected(word.from, word.to),
+      isNonWordOnly: (word) =>
+        this.run.coverage(word.from, word.to, this.doc) === "non-word-only" ||
+        overlaps(this.retyped, word.from, word.to),
     };
   }
 
@@ -410,8 +422,12 @@ export class FieldSession {
     // The browser reports caret moves late, so ask for the position rather than trust the last report.
     const { cursor } = this.field.read();
     if (cursor === null) return;
-    const accepted = items
-      .map(({ target, decision }) => ({ target, decision, text: this.accept(target, decision) }))
+    const evaluated = items.map(({ target, decision }) => ({ target, decision, text: this.accept(target, decision) }));
+    // Once a retyped word is confirmed valid (no non-word fix), settle it so later delayed passes skip it.
+    for (const { target, text } of evaluated) {
+      if (target.soft === "retyped" && text === null) this.settle(target);
+    }
+    const accepted = evaluated
       .filter((i): i is typeof i & { text: string } => i.text !== null)
       .filter(({ target }) => cursor < target.from || cursor > target.to)
       .sort((a, b) => a.target.from - b.target.from);
@@ -477,7 +493,7 @@ export class FieldSession {
     const type = errorTypeOf(decision);
     if (type === "non_word" ? !settings.fixNonWords : !settings.fixRealWords) return null;
     if (target.soft && type !== "non_word") return null;
-    const threshold = target.soft
+    const threshold = target.soft === "proper-name"
       ? settings.properNameThreshold
       : type === "non_word"
         ? settings.nonWordThreshold

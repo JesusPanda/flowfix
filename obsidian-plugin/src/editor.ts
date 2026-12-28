@@ -54,8 +54,10 @@ type Outcome = "none" | "answered" | "dropped";
 class FlowFixView {
   private readonly run = new TypingRun();
   private readonly learner = new BackspaceLearner();
-  /** Words the user settled by hand: undone fixes and retyped words. */
+  /** Words the user explicitly kept (rejected FlowFix fixes or confirmed valid retyped words). */
   private settled: Range[] = [];
+  /** Words the user backspaced and retyped: still fix if misspelled, leave alone if valid. */
+  private retyped: Range[] = [];
   /** Fixes that Backspace would undo right now, in document order. */
   private armed: number[] = [];
   private armedAt = 0;
@@ -104,6 +106,9 @@ class FlowFixView {
     tr.changes.iterChanges((from, to, at, _end, text) => changes.push({ from, to, at, text: text.toString() }), true);
 
     this.settled = this.settled
+      .map((r) => ({ from: tr.changes.mapPos(r.from, 1), to: tr.changes.mapPos(r.to, -1) }))
+      .filter((r) => r.to > r.from);
+    this.retyped = this.retyped
       .map((r) => ({ from: tr.changes.mapPos(r.from, 1), to: tr.changes.mapPos(r.to, -1) }))
       .filter((r) => r.to > r.from);
     if (this.lastAnswered) {
@@ -162,9 +167,9 @@ class FlowFixView {
   private onDeleted(tr: Transaction, change: { from: number; to: number }): void {
     if (tr.isUserEvent("delete.backward")) {
       const { doc } = tr.startState;
-      this.learner.onDelete(doc, change.from, change.to, (a, b) => this.run.active && a >= this.run.from && b <= this.run.to);
+      this.learner.onDelete(doc, change.from, change.to, (a, b) => this.run.wasTyped(a, b));
     } else this.learner.cancel();
-    this.run.delete(change.from, change.to);
+    this.run.delete(change.from, change.to, tr.newDoc);
   }
 
   /** Paste, sync, another plugin, list renumbering. Harmless unless it touches what the user is typing. */
@@ -183,8 +188,8 @@ class FlowFixView {
     doc: EditorState["doc"],
     pair: { before: string; after: string; complete: boolean; from: number; to: number },
   ): void {
-    // Whatever they settled on, they chose it.
-    this.settle(pair);
+    // Allow non-word fixes if the retyped word is still misspelled, but never swap a valid real word.
+    this.markRetyped(pair);
     if (!this.host.settings.enabled || !isLearnable(pair.before, pair.after)) return;
     const line = doc.lineAt(pair.from);
     const inline = inlineProtectedRanges(line.text);
@@ -207,6 +212,11 @@ class FlowFixView {
   private settle(range: Range): void {
     this.settled.push({ from: range.from, to: range.to });
     if (this.settled.length > 200) this.settled.shift();
+  }
+
+  private markRetyped(range: Range): void {
+    this.retyped.push({ from: range.from, to: range.to });
+    if (this.retyped.length > 200) this.retyped.shift();
   }
 
   // ---- Asking the daemon. Always off the keystroke path. ----
@@ -249,12 +259,15 @@ class FlowFixView {
       protectProperNames: settings.protectProperNames,
       fixObviousNameTypos: settings.fixObviousNameTypos,
       isBlocked: (word) =>
-        !this.run.covers(word.from, word.to, state.doc) ||
+        this.run.coverage(word.from, word.to, state.doc) === "none" ||
         overlaps(this.settled, word.from, word.to) ||
         // Never re-judge our own output, or two passes could flip a word back and forth.
         state.field(fixField).some((f) => f.from < word.to && f.to > word.from) ||
         memory.blocksWord(word.text) ||
         inProtectedNode(state, word.from),
+      isNonWordOnly: (word) =>
+        this.run.coverage(word.from, word.to, state.doc) === "non-word-only" ||
+        overlaps(this.retyped, word.from, word.to),
     };
   }
 
@@ -341,8 +354,12 @@ class FlowFixView {
     if (!this.canCheck()) return;
     const { state } = this.view;
     const { head } = state.selection.main;
-    const accepted = items
-      .map(({ target, decision }) => ({ target, decision, text: this.accept(target, decision) }))
+    const evaluated = items.map(({ target, decision }) => ({ target, decision, text: this.accept(target, decision) }));
+    // Once a retyped word is confirmed valid (no non-word fix), settle it so later delayed passes skip it.
+    for (const { target, text } of evaluated) {
+      if (target.soft === "retyped" && text === null) this.settle(target);
+    }
+    const accepted = evaluated
       .filter((i): i is typeof i & { text: string } => i.text !== null)
       .filter(({ target }) => state.doc.sliceString(target.from, target.to) === target.text)
       .filter(({ target }) => head < target.from || head > target.to)
@@ -388,7 +405,7 @@ class FlowFixView {
     const type = errorTypeOf(decision);
     if (type === "non_word" ? !settings.fixNonWords : !settings.fixRealWords) return null;
     if (target.soft && type !== "non_word") return null;
-    const threshold = target.soft
+    const threshold = target.soft === "proper-name"
       ? settings.properNameThreshold
       : type === "non_word"
         ? settings.nonWordThreshold

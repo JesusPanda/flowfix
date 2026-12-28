@@ -400,6 +400,28 @@ describe("learning from Backspace", () => {
     await type("rd ");
     expect(daemon.sent).toEqual([]);
   });
+  it("still fixes a word that remains misspelled after Backspace, while leaving valid retyped words alone", async () => {
+    daemon.nonWords = { becuse: "because", reaserh: "research" };
+    // Mid-word reflexive Backspace that still ends in a non-word.
+    await type("I went becuase");
+    await backspace(3);
+    await type("se ");
+    expect(text()).toBe("I went because ");
+
+    // Backspace that ends in a real word must NOT be swapped by real-word correction.
+    open();
+    await type("a wrol");
+    await backspace(3);
+    await type("orld document ");
+    await settle();
+    expect(text()).toBe("a world document ");
+
+    // Backspacing into an existing misspelled word and leaving it still misspelled fixes it, without touching older words.
+    open("teh reasehrh", 12);
+    await backspace(3);
+    await type("rh ");
+    expect(text()).toBe("teh research ");
+  });
 });
 
 describe("highlight", () => {

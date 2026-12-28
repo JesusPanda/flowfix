@@ -377,7 +377,8 @@ class CandidateGenerator:
     def record_personal_correction(self, typed: str, corrected: str, weight: float = 1.0) -> None:
         t = typed.lower().strip()
         c = corrected.strip()
-        if t and c and t != c.lower():
+        # Only learn targets that are real words or capitalized names, never partial-backspace typos.
+        if t and c and t != c.lower() and (self.is_known_word(c) or c[0].isupper()):
             self.personal_confusions[t][c] = self.personal_confusions[t].get(c, 0.0) + weight
 
     def _in_dict(self, low: str) -> bool:

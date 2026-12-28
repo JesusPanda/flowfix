@@ -52,7 +52,7 @@ describe("channels", () => {
     await r.controller.check();
     expect(r.installed()).toEqual(["ui"]);
     expect(r.api.selectModel).not.toHaveBeenCalled();
-    expect(r.notices).toEqual(["FlowFix UI updated to v0.1.1"]);
+    expect(r.notices).toEqual(["FlowFix software updated to v0.1.1"]);
     expect(r.controller.view("models")).toMatchObject({ status: "Update available: models-v2", canInstall: true });
   });
 
@@ -266,7 +266,7 @@ describe("in Obsidian", () => {
   it("replaces its three files on connect, reloads and says so, without touching the model", async () => {
     updates = found("0.1.1", "models-v2");
     await load();
-    await vi.waitFor(() => expect(stub.notices).toEqual(["FlowFix UI updated to v0.1.1"]));
+    await vi.waitFor(() => expect(stub.notices).toEqual(["FlowFix software updated to v0.1.1"]));
     expect(stub.requests.find((r) => r.url.includes("/updates?"))!.url).toMatch(/\/updates\?client_version=0\.1\.0&force=false$/);
     expect(posts()).toEqual([{ target: "ui_obsidian" }]);
     expect(disk).toEqual({ [`${DIR}/main.js`]: NEW["main.js"], [`${DIR}/styles.css`]: NEW["styles.css"], [`${DIR}/manifest.json`]: NEW["manifest.json"] });
@@ -309,14 +309,14 @@ describe("in Obsidian", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     updates = found("0.1.1");
     await load(null, manager);
-    await vi.waitFor(() => expect(stub.notices).toEqual(["FlowFix UI updated to v0.1.1. Restart to finish."]));
+    await vi.waitFor(() => expect(stub.notices).toEqual(["FlowFix software updated to v0.1.1. Restart to finish."]));
     expect(disk[`${DIR}/main.js`]).toBe("new code");
   });
 
   it("shows a new model and updates it on click, writing no files", async () => {
     updates = found("0.1.0", "models-v2");
     await load();
-    const [ui, model] = [row("Plugin UI"), row("Model pack")];
+    const [ui, model] = [row("Software"), row("Model")];
     await vi.waitFor(() => expect(model.descEl.textContent).toBe("Update available: models-v2"));
     expect([ui.descEl.textContent, ui.buttonEl.disabled]).toEqual(["v0.1.0 (up to date)", true]);
     expect([model.buttonEl.textContent, model.buttonEl.disabled]).toEqual(["Update model", false]);
@@ -352,7 +352,7 @@ describe("in Obsidian", () => {
     updates = found("0.1.1");
     check.buttonEl.click();
     expect([check.buttonEl.textContent, check.buttonEl.disabled]).toEqual(["Checking…", true]);
-    await vi.waitFor(() => expect(row("Plugin UI").descEl.textContent).toBe("Update available: v0.1.1"));
+    await vi.waitFor(() => expect(row("Software").descEl.textContent).toBe("Update available: v0.1.1"));
     expect(stub.requests.some((r) => r.url.endsWith("force=true"))).toBe(true);
     expect(posts()).toEqual([]);
   });

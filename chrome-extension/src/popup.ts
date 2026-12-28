@@ -139,7 +139,7 @@ function renderModel(): void {
 
 function renderUpdates(): void {
   const blocked = document.body.dataset.state === "blocked";
-  for (const [channel, id, action] of [["ui", "UI", "Update UI"], ["models", "Model", "Update model"]] as const) {
+  for (const [channel, id, action] of [["ui", "UI", "Update software"], ["models", "Model", "Update model"]] as const) {
     const view = updates.view(channel, blocked);
     const status = $(`update${id}Status`);
     if (status.textContent !== view.status) status.textContent = view.status;

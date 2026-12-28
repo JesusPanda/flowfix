@@ -8,15 +8,17 @@ export const CONTEXT_AFTER = 128;
 
 /** A word the daemon may be asked about. Offsets are document offsets. */
 export interface Target extends Word {
-  /** A soft guard that raises the bar instead of blocking the request. */
-  soft: "proper-name" | null;
+  /** A soft guard that restricts the word to non-word fixes (and raises the bar for proper names). */
+  soft: "proper-name" | "retyped" | null;
 }
 
 export interface GuardOptions {
   protectProperNames: boolean;
   fixObviousNameTypos: boolean;
-  /** Extra per-word veto: ignore list, manual edits, rejected fixes, words the user did not just type. */
+  /** Extra per-word veto: ignore list, rejected fixes, words the user did not just type. */
   isBlocked(word: Word): boolean;
+  /** Words the user backspaced and retyped: still fix if misspelled, never swap if it is a valid word. */
+  isNonWordOnly?(word: Word): boolean;
 }
 
 /** null when the word must not be touched. */
@@ -28,7 +30,9 @@ function toTarget(word: Word, guard: Guard | null, lineFrom: number, options: Gu
       target.soft = "proper-name";
     }
   } else if (guard) return null;
-  return options.isBlocked(target) ? null : target;
+  if (options.isBlocked(target)) return null;
+  if (!target.soft && options.isNonWordOnly?.(target)) target.soft = "retyped";
+  return target;
 }
 
 export interface SingleCheck {

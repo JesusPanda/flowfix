@@ -220,7 +220,7 @@ export class UpdateController {
     if (outcome.kind === "failed") throw new Error(outcome.message);
     if (outcome.kind !== "done") throw new Error("Another update is in progress. Try again.");
     const { version, reload_required } = outcome.reply;
-    return `FlowFix UI updated to v${version}${reload_required ? ". Restart to finish." : ""}`;
+    return `FlowFix software updated to v${version}${reload_required ? ". Restart to finish." : ""}`;
   }
 
   /** Null if the user has nothing to hear yet, because the daemon goes on by itself. */

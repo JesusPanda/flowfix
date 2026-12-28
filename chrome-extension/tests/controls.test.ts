@@ -302,4 +302,29 @@ describe("learning from corrections by hand", () => {
     el.dispatchEvent(new InputEvent("input", { inputType: "historyUndo", bubbles: true }));
     expect(daemon.sent).toEqual([{ typed: "teh", suggested: "the", accepted: false, error_type: "non_word" }]);
   });
+
+  it("still fixes a word that remains misspelled after Backspace, while leaving valid retyped words alone", async () => {
+    const { el, daemon } = mount(AREA);
+    daemon.single.becuse = decide("because");
+    await type("I went becuase");
+    for (let i = 0; i < 3; i++) {
+      backspace();
+      await tick(30);
+    }
+    await type("se ");
+    await tick(10);
+    expect(value(el)).toBe("I went because ");
+
+    // Retyping a valid word protects it from real-word swaps.
+    const second = mount(AREA);
+    second.daemon.batch.world = decide("word", { error_type: "real_word" });
+    await type("a wrol");
+    for (let i = 0; i < 3; i++) {
+      backspace();
+      await tick(30);
+    }
+    await type("orld document ");
+    await tick(500);
+    expect(value(second.el)).toBe("a world document ");
+  });
 });

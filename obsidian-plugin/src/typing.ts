@@ -1,6 +1,8 @@
 import type { Text } from "@codemirror/state";
 import { lastWordBefore, isWordChar } from "./words";
 
+export type RunCoverage = "full" | "non-word-only" | "none";
+
 /**
  * Remembers the stretch of text the user has just typed without navigating away.
  * Only words that lie fully inside it may be corrected, so older text is never touched.
@@ -8,8 +10,8 @@ import { lastWordBefore, isWordChar } from "./words";
 export class TypingRun {
   from = -1;
   to = -1;
-  /** The run began by editing existing text, so its first word was chosen deliberately. */
-  private deliberate = false;
+  /** How the run began: forward typing, backspacing into text, or an explicit mid-text/selection edit. */
+  private mode: "typing" | "backspace" | "edit" = "typing";
   /** One timestamp per character in the run. NaN where unknown. */
   private times: number[] = [];
 
@@ -19,31 +21,48 @@ export class TypingRun {
 
   reset(): void {
     this.from = this.to = -1;
-    this.deliberate = false;
+    this.mode = "typing";
     this.times = [];
   }
 
-  private start(at: number, deliberate: boolean): void {
+  private start(at: number, mode: "typing" | "backspace" | "edit"): void {
     this.from = this.to = at;
-    this.deliberate = deliberate;
+    this.mode = mode;
     this.times = [];
   }
 
   /** `after` is the rest of the line behind the insertion, `replaced` is true if a selection was overwritten. */
   insert(at: number, text: string, now: number, after: string, replaced: boolean): void {
-    if (replaced || !this.active || at !== this.to) this.start(at, replaced || /[\p{L}\p{N}]/u.test(after));
+    if (replaced || !this.active || at !== this.to) {
+      this.start(at, replaced || /[\p{L}\p{N}]/u.test(after) ? "edit" : "typing");
+    }
     this.to += text.length;
     // Text that arrives in one lump has no per-key timing.
     if (text.length === 1) this.times.push(now);
     else for (let i = 0; i < text.length; i++) this.times.push(NaN);
   }
 
-  delete(from: number, to: number): void {
+  delete(from: number, to: number, doc?: Text): void {
     if (this.active && to === this.to && from >= this.from) {
       this.to = from;
       this.times.length = this.to - this.from;
     } else {
-      this.start(from, true);
+      // Backspacing at the end of text (nothing alphanumeric after the caret): if the caret lands
+      // inside a word on the line, cover from that word's start in "backspace" mode so a
+      // still-misspelled non-word can still be fixed. Mid-text deletions stay in "edit" mode.
+      const line = doc && from <= doc.length ? doc.lineAt(from) : null;
+      const midText = line ? /[\p{L}\p{N}]/u.test(doc!.sliceString(from, line.to)) : false;
+      if (midText) {
+        this.start(from, "edit");
+      } else {
+        let start = from;
+        if (line) {
+          while (start > line.from && isWordChar(doc!.sliceString(start - 1, start))) start--;
+        }
+        this.start(start, "backspace");
+        this.to = from;
+        this.times = new Array<number>(from - start).fill(NaN);
+      }
     }
   }
 
@@ -61,9 +80,19 @@ export class TypingRun {
     }
   }
 
+  /** True only when `[from, to]` was typed in the current forward typing run (not pre-existing text). */
+  wasTyped(from: number, to: number): boolean {
+    return this.active && this.mode === "typing" && from >= this.from && to <= this.to;
+  }
+
+  coverage(from: number, to: number, doc: Text): RunCoverage {
+    if (!this.active || from < this.from || to > this.to) return "none";
+    if (this.mode === "typing" || /[\p{L}\p{N}]/u.test(doc.sliceString(this.from, from))) return "full";
+    return this.mode === "backspace" ? "non-word-only" : "none";
+  }
+
   covers(from: number, to: number, doc: Text): boolean {
-    if (!this.active || from < this.from || to > this.to) return false;
-    return !this.deliberate || /[\p{L}\p{N}]/u.test(doc.sliceString(this.from, from));
+    return this.coverage(from, to, doc) !== "none";
   }
 
   /** Gaps before each character, or undefined if any is unknown. */
