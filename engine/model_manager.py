@@ -82,9 +82,7 @@ def hf_cache_dir_for(repo_id: str) -> Path:
 
 
 def is_tier_installed(tier: str, root: Path = ROOT) -> bool:
-    if is_checkpoint_installed(tier, root):
-        return True
-    return hf_cache_dir_for(TIER_SPECS[tier].hf_backbone).exists()
+    return is_checkpoint_installed(tier, root)
 
 
 def resolve_tier_runtime(tier: str, root: Path = ROOT) -> Tuple[str, str]:

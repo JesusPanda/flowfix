@@ -116,11 +116,7 @@ jobs:
       - name: Collect release files
         run: |
           mkdir -p release-files
-          cp release-artifacts/flowfix-obsidian-plugin/flowfix-obsidian-plugin.zip release-files/
-          cp release-artifacts/flowfix-obsidian-plugin/main.js release-files/
-          cp release-artifacts/flowfix-obsidian-plugin/manifest.json release-files/
-          cp release-artifacts/flowfix-obsidian-plugin/styles.css release-files/
-          cp release-artifacts/flowfix-chrome-extension/flowfix-chrome-extension.zip release-files/
+          find release-artifacts -type f \( -name "*.zip" -o -name "main.js" -o -name "manifest.json" -o -name "styles.css" \) -exec cp {} release-files/ \;
           ls -lh release-files/
 
       - name: Publish to GitHub Release
