@@ -186,7 +186,7 @@ await test("works again after Chrome stops the service worker", async (page) => 
   await expectText(page, "I saw the ");
 });
 
-await test("shows the fix without moving the page", async (page) => {
+await test("shows the fix as an inline highlight without moving the page", async (page) => {
   await open(page, "plain");
   const layout = () => page.evaluate(() => JSON.stringify([document.getElementById("editor").getBoundingClientRect(), document.documentElement.scrollHeight]));
   await type(page, "I saw teh");
@@ -195,9 +195,23 @@ await test("shows the fix without moving the page", async (page) => {
   await expectText(page, "I saw the ");
   await sleep(150);
   assert.equal(await layout(), before);
-  assert.equal(await page.evaluate(() => document.querySelectorAll("flowfix-notice").length), 1);
-  assert.equal(await page.evaluate(() => CSS.highlights.get("flowfix-corrected")?.size), 1);
-  await page.screenshot({ path: join(out, "notice.png"), clip: { x: 0, y: 0, width: 800, height: 80 } });
+  assert.equal(await page.evaluate(() => document.querySelectorAll("flowfix-notice").length), 0);
+  assert.equal(await page.evaluate(() => document.querySelectorAll("flowfix-highlight").length), 1);
+  await page.screenshot({ path: join(out, "highlight-rich.png"), clip: { x: 0, y: 0, width: 800, height: 80 } });
+  // Backspace undo clears the highlight immediately.
+  await page.keyboard.press("Backspace");
+  await expectText(page, "I saw teh ");
+  assert.equal(await page.evaluate(() => document.querySelectorAll("flowfix-highlight").length), 0);
+  await resetSettings();
+
+  // Also highlights inline inside plain textareas without any side popup.
+  await open(page, "textarea");
+  await type(page, "I saw teh ");
+  await expectText(page, "I saw the ");
+  await sleep(150);
+  assert.equal(await page.evaluate(() => document.querySelectorAll("flowfix-notice").length), 0);
+  assert.equal(await page.evaluate(() => document.querySelectorAll("flowfix-highlight").length), 1);
+  await page.screenshot({ path: join(out, "highlight-textarea.png"), clip: { x: 0, y: 0, width: 800, height: 140 } });
 });
 
 await test("popup shows the daemon and changes settings", async (page) => {
@@ -295,17 +309,17 @@ await test("the popup updates the model without touching the UI", async (page) =
 // Last, because it restarts the extension under every open page.
 await test("a new UI installs itself once, and the extension restarts with it", async (page) => {
   daemon.requests.length = 0;
-  daemon.latest.ui = "0.1.1";
+  daemon.latest.ui = daemon.nextUi;
   const installs = () => daemon.requests.filter((r) => r.path === "/updates/install").map((r) => r.body);
   await page.goto(`${EXTENSION_ORIGIN}/popup.html`);
   // The new worker reports its new version without being asked.
-  for (let i = 0; i < 50 && !daemon.requests.some((r) => r.path.includes("client_version=0.1.1")); i++) await sleep(100);
+  for (let i = 0; i < 50 && !daemon.requests.some((r) => r.path.includes(`client_version=${daemon.nextUi}`)); i++) await sleep(100);
   assert.ok(page.isClosed(), "Chrome closes the pages of an extension that restarts");
-  assert.ok(daemon.requests.some((r) => r.path.includes("client_version=0.1.1")), "restarted with the new version");
+  assert.ok(daemon.requests.some((r) => r.path.includes(`client_version=${daemon.nextUi}`)), "restarted with the new version");
   assert.deepEqual(installs(), [{ target: "ui_chrome" }]);
   const popup = await browser.newPage();
   await popup.goto(`${EXTENSION_ORIGIN}/popup.html`);
-  await popup.waitForFunction(() => document.getElementById("updateUIStatus").textContent === "v0.1.1 (up to date)", { timeout: 5000 });
+  await popup.waitForFunction((v) => document.getElementById("updateUIStatus").textContent === `v${v} (up to date)`, { timeout: 5000 }, daemon.nextUi);
   await popup.close();
   const editor = await browser.newPage();
   await open(editor, "textarea");

@@ -61,7 +61,10 @@ async function startPages() {
 async function startDaemon() {
   // Set DAEMON_PORT to test against a real daemon that is already running there.
   if (process.env.DAEMON_PORT) return { requests: [], server: http.createServer() };
-  const daemon = { requests: [], allowed: EXTENSION_ORIGIN, delay: 5, models: { active: "medium", status: "ok", progress: "", freed_mb: 0 }, modelVersion: "models-v1", latest: { ui: "0.1.0", models: "models-v1" } };
+  const currentUi = JSON.parse(await readFile(join(here, "../dist/manifest.json"), "utf8")).version;
+  const parts = currentUi.split(".").map(Number);
+  const nextUi = `${parts[0] ?? 0}.${parts[1] ?? 1}.${(parts[2] ?? 0) + 1}`;
+  const daemon = { requests: [], allowed: EXTENSION_ORIGIN, delay: 5, models: { active: "medium", status: "ok", progress: "", freed_mb: 0 }, modelVersion: "models-v1", currentUi, nextUi, latest: { ui: currentUi, models: "models-v1" } };
   const update = (channel, current, latest) => ({ channel, current_version: current, latest_version: latest, latest_tag: channel === "ui" ? `v${latest}` : latest, update_available: current !== latest, published_at: null, release_notes: "" });
   const tier = (id, params_m, disk_mb) => {
     const active = id === daemon.models.active;
