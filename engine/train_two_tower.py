@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from benchmark.data.noise_generator import NoiseConfig, NoiseGenerator
+from engine.noise_generator import NoiseConfig, NoiseGenerator
 from engine.candidates import Candidate, CandidateGenerator, phonetic_key
 from engine.two_tower import MAX_WORD_CHARS, TwoTowerRankerModel, encode_word_chars
 
@@ -30,7 +30,7 @@ SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 def fetch_clean_sentences(num_sentences: int = 8000, seed: int = 42) -> List[str]:
     """Pull diverse clean English sentences (cached locally after first download)."""
     rng = random.Random(seed)
-    cache_path = ROOT / "benchmark" / "data" / "train_sentences_cache.txt"
+    cache_path = ROOT / "checkpoints" / "train_sentences_cache.txt"
     if cache_path.exists():
         cached = [l.strip() for l in cache_path.read_text(encoding="utf-8").splitlines() if l.strip()]
         if len(cached) >= min(num_sentences, 4000):

@@ -10,7 +10,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from engine.candidates import Candidate, CandidateGenerator
 from engine.guards import preserve_casing, should_protect_word
-from engine.scorers import BaseContextScorer, Seq2SeqScorer
+from engine.scorers import BaseContextScorer
 
 # Matches word-like spans (including Unicode accented letters like Björn/Chloé) along with offsets
 TOKEN_RE = re.compile(r"[A-Za-z\u00C0-\u024F0-9]+(?:['\u2019-][A-Za-z\u00C0-\u024F0-9]+)*")

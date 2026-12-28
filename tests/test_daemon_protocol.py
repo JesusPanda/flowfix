@@ -40,12 +40,15 @@ def run_all_tests(arch: str = "mlm", model: str = "jhu-clsp/ettin-encoder-17m", 
         assert h["vram_mb"] is not None and h["vram_mb"] > 0
     print("[PASS] /health:", h)
 
-    # 2. Security middleware: evil Origin, evil Host, non-JSON POST
+    # 2. Security middleware: evil Origin, unpinned Chrome ext, evil Host, non-JSON POST, Obsidian & pinned Chrome Ext
     assert client.get("/health", headers={"Origin": "https://evil.com"}).status_code == 403
+    assert client.get("/health", headers={"Origin": "chrome-extension://bad/path"}).status_code == 403
+    assert client.get("/health", headers={"Origin": "chrome-extension://abcdefghijklmnopabcdefghijklmnop"}).status_code == 403
     assert client.get("/health", headers={"Host": "evil.com:8765"}).status_code == 403
     assert client.get("/health", headers={"Origin": "app://obsidian.md"}).status_code == 200
+    assert client.get("/health", headers={"Origin": "chrome-extension://edoihophemphcpaplfnflimocdnfmjom"}).status_code == 200
     assert client.post("/correct", content="x=1", headers={"Content-Type": "application/x-www-form-urlencoded"}).status_code == 415
-    print("[PASS] Security middleware (Origin/Host/Content-Type)")
+    print("[PASS] Security middleware (Origin/Host/Content-Type/Pinned-Chrome-Ext)")
 
     # 3. Single-word /correct with high confidence on typos
     for before, typo, after, expected in [

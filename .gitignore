@@ -5,10 +5,9 @@ __pycache__/
 .pytest_cache/
 node_modules/
 obsidian-plugin/node_modules/
+chrome-extension/node_modules/
 models_cache/
 checkpoints/
-benchmark/data/train_sentences_cache.txt
-benchmark/smoke_results.jsonl
 *.pt
 *.bin
 *.safetensors

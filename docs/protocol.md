@@ -262,8 +262,9 @@ The daemon sees everything the user types, and any web page can try to reach a l
 
 1. Bind to `127.0.0.1` only, never `0.0.0.0`.
 2. Reject a `Host` header other than `127.0.0.1:<port>` or `localhost:<port>`. This stops DNS rebinding.
-3. Reject any request whose `Origin` header is present and not `app://obsidian.md`. The plugin uses Obsidian's
-   `requestUrl`, which is not subject to CORS, so an ordinary web page is the only expected sender of another origin.
+3. Reject any request whose `Origin` header is present and not `app://obsidian.md` or the pinned Chrome extension ID
+   `chrome-extension://edoihophemphcpaplfnflimocdnfmjom`. The Obsidian plugin uses `requestUrl` (no CORS) and the Chrome
+   extension sends requests from its MV3 background service worker; an ordinary web page or other extension is rejected with `403`.
    Do **not** enable wildcard CORS.
 4. Require `application/json` on POST, so a page cannot send a "simple" cross-site form post.
 5. Do not log `text_before`, `target_word` or `text_after` by default.

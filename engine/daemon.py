@@ -22,7 +22,7 @@ if str(ROOT) not in sys.path:
 
 from engine import __version__
 from engine.corrector import EngineConfig, FlowFixEngine
-from engine.scorers import BaseContextScorer, CausalLMScorer, MLMScorer, Seq2SeqScorer
+from engine.scorers import BaseContextScorer, MLMScorer
 from engine.two_tower import TwoTowerScorer
 
 # ---------------------------------------------------------------------------
@@ -124,10 +124,6 @@ class DaemonState:
             return TwoTowerScorer(self.model_id, device=self.device)
         if self.architecture == "mlm":
             return MLMScorer(self.model_id, device=self.device, trust_remote_code=self.trust_remote_code)
-        if self.architecture == "causal":
-            return CausalLMScorer(self.model_id, device=self.device, trust_remote_code=self.trust_remote_code)
-        if self.architecture == "seq2seq":
-            return Seq2SeqScorer(self.model_id, device=self.device, trust_remote_code=self.trust_remote_code)
         raise ValueError(f"Unsupported architecture: {self.architecture}")
 
     def _load_engine(self) -> None:
@@ -217,6 +213,35 @@ def _decision_to_dict(dec) -> dict:
     return out
 
 
+MODEL_TIERS = {
+    "small": ("checkpoints/flowfix-two-tower-ettin17m", "jhu-clsp/ettin-encoder-17m"),
+    "medium": ("checkpoints/flowfix-two-tower-ettin32m", "jhu-clsp/ettin-encoder-32m"),
+    "large": ("checkpoints/flowfix-two-tower-roberta", "FacebookAI/roberta-base"),
+}
+
+
+def resolve_tier(tier: str) -> tuple[str, str]:
+    """Return (model_path_or_repo, architecture) for 'small' | 'medium' | 'large'."""
+    rel_ckpt, fallback_repo = MODEL_TIERS[tier]
+    ckpt = ROOT / rel_ckpt
+    if (ckpt / "two_tower_weights.pt").exists():
+        return str(ckpt), "two_tower"
+    return fallback_repo, "mlm"
+
+
+PINNED_CHROME_ORIGIN = "chrome-extension://edoihophemphcpaplfnflimocdnfmjom"
+
+
+def _is_allowed_origin(origin: Optional[str]) -> bool:
+    if origin is None:
+        return True
+    allowed = {"app://obsidian.md", PINNED_CHROME_ORIGIN}
+    extra = os.environ.get("FLOWFIX_ALLOWED_ORIGINS", "")
+    if extra:
+        allowed.update(o.strip() for o in extra.split(",") if o.strip())
+    return origin in allowed
+
+
 def create_app(
     model_id: str = "jhu-clsp/ettin-encoder-68m",
     architecture: str = "mlm",
@@ -245,7 +270,7 @@ def create_app(
     async def local_only(request: Request, call_next):
         host = request.headers.get("host", "")
         origin = request.headers.get("origin")
-        if host not in allowed_hosts or origin not in {None, "app://obsidian.md"}:
+        if host not in allowed_hosts or not _is_allowed_origin(origin):
             return JSONResponse({"detail": "forbidden"}, status_code=403)
         if request.method == "POST" and not request.headers.get("content-type", "").startswith("application/json"):
             return JSONResponse({"detail": "application/json required"}, status_code=415)
@@ -404,7 +429,7 @@ def create_app(
     async def ws_endpoint(websocket: WebSocket):
         host = websocket.headers.get("host", "")
         origin = websocket.headers.get("origin")
-        if host not in allowed_hosts or origin not in {None, "app://obsidian.md"}:
+        if host not in allowed_hosts or not _is_allowed_origin(origin):
             await websocket.close(code=1008)
             return
         await websocket.accept()
@@ -442,26 +467,23 @@ def create_app(
 def main() -> None:
     import uvicorn
 
-    default_ckpt = ROOT / "checkpoints" / "flowfix-two-tower-roberta"
-    if (default_ckpt / "two_tower_weights.pt").exists():
-        default_model = str(default_ckpt)
-        default_arch = "two_tower"
-    else:
-        default_model = "FacebookAI/roberta-base"
-        default_arch = "mlm"
-
     parser = argparse.ArgumentParser(description="FlowFix local GPU inference daemon")
-    parser.add_argument("--model", default=os.environ.get("FLOWFIX_MODEL", default_model))
-    parser.add_argument("--arch", default=os.environ.get("FLOWFIX_ARCH", default_arch), choices=["mlm", "causal", "seq2seq", "two_tower", "none"])
+    parser.add_argument("--tier", default=os.environ.get("FLOWFIX_TIER", "large"), choices=["small", "medium", "large"])
+    parser.add_argument("--model", default=os.environ.get("FLOWFIX_MODEL", ""))
+    parser.add_argument("--arch", default=os.environ.get("FLOWFIX_ARCH", ""), choices=["", "two_tower", "mlm", "none"])
     parser.add_argument("--device", default=os.environ.get("FLOWFIX_DEVICE", "cuda:0"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("FLOWFIX_PORT", "8765")))
     parser.add_argument("--state-file", default=str(Path.home() / ".flowfix" / "personal_state.json"))
     parser.add_argument("--sync-load", action="store_true", help="Wait for model load before binding port")
     args = parser.parse_args()
 
+    tier_model, tier_arch = resolve_tier(args.tier)
+    model_id = args.model or tier_model
+    arch = args.arch or tier_arch
+
     app = create_app(
-        model_id=args.model,
-        architecture=args.arch,
+        model_id=model_id,
+        architecture=arch,
         device=args.device,
         port=args.port,
         state_file=Path(args.state_file),

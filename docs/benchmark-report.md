@@ -1,6 +1,18 @@
 # FlowFix Multi-GPU Tiny Model Benchmark Report
 
-Evaluated on `benchmark/data/eval_suite.jsonl` (**285 examples**: 279 labeled edits across 1/2/3-edit typos, phonetic slips, real-word context errors, clustered dirty context, split/merge, and the user's real typing style + **100 clean preservation examples / 1,033 clean words** covering proper names, numbers/dates, tech jargon, slang, and prose).
+## Final Selected Model Tiers (Production Lineup)
+
+After testing 37 off-the-shelf and fine-tuned configurations (11M–800M params), we selected a 3-tier fine-tuned **Two-Tower Context + Character Ranker** lineup:
+
+| Tier | CLI Flag | Checkpoint / Backbone | Params | VRAM | F0.5 | Precision | Non-Word | Real-Word | Broken / 1k | Latency (5080 / 3060) |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Small** *(low-RAM / weak PCs)* | `--tier small` | `flowfix-two-tower-ettin17m` (`ettin-encoder-17m`) | 17.3M | **67 MB** | **92.48%** | **99.0%** | 79.2% | 54.4% | **0.97** | **~7.6 ms** (3060) |
+| **Medium** *(best size/quality balance)* | `--tier medium` | `flowfix-two-tower-ettin32m` (`ettin-encoder-32m`) | 32.5M | **124 MB** | **93.94%** | **99.1%** | 81.5% | 66.2% | **0.00** | **9.2 ms / 9.3 ms** |
+| **Large** *(default, best accuracy)* | `--tier large` | `flowfix-two-tower-roberta` (`roberta-base`) | 125.2M | **488 MB** | **94.86%** | **98.7%** | 82.9% | **79.4%** | **0.00** | **9.0 ms / 10.1 ms** |
+
+---
+
+Evaluated on a 285-sentence gold suite (**279 labeled edits** across 1/2/3-edit typos, phonetic slips, real-word context errors, clustered dirty context, split/merge, and real fast-typing sentences + **100 clean preservation examples / 1,033 clean words** covering proper names, numbers/dates, tech jargon, slang, and prose).
 
 - **Primary GPU:** NVIDIA GeForce RTX 5080 (16 GB, CUDA 12.8 / PyTorch 2.11)
 - **Secondary GPU:** NVIDIA GeForce RTX 3060 (12 GB, CUDA 12.8 / PyTorch 2.11)

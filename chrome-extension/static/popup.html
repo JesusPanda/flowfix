@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>FlowFix</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body data-state="connecting">
+    <header>
+      <img src="icons/icon-48.png" alt="" width="24" height="24" />
+      <h1>FlowFix</h1>
+      <label class="switch"><span class="sr">Fix typos as you type</span><input type="checkbox" role="switch" id="enabled" /></label>
+    </header>
+
+    <section class="status" aria-live="polite">
+      <p><span class="dot"></span><strong id="state">Connecting…</strong> <span id="details"></span></p>
+      <div id="offlineHelp" hidden>
+        <p>The FlowFix daemon is not running. Start it from the FlowFix folder:</p>
+        <code>.\scripts\start-daemon.ps1</code>
+        <p>Then <button id="recheck" class="link">check again</button>.</p>
+      </div>
+      <div id="blockedHelp" hidden>
+        <p>The daemon is running but does not accept this extension. Allow this origin in the daemon:</p>
+        <code id="origin"></code>
+      </div>
+    </section>
+
+    <div id="options">
+      <section>
+        <label class="row"><span id="siteName">This site</span><input type="checkbox" role="switch" id="siteOn" /></label>
+        <label class="row"
+          ><span>Run on</span>
+          <select id="siteMode">
+            <option value="all">all sites except paused ones</option>
+            <option value="chosen">only sites I turn on</option>
+          </select></label
+        >
+      </section>
+
+      <section>
+        <h2>What to fix</h2>
+        <label class="row"><span>Misspelled words</span><input type="checkbox" role="switch" id="fixNonWords" /></label>
+        <label class="slider" data-needs="fixNonWords"
+          ><span>Confidence needed</span><input type="range" id="nonWordThreshold" min="0.5" max="1" step="0.01" /><output id="nonWordThresholdValue"></output></label>
+        <label class="row"><span>Wrong words, such as “world” for “word”</span><input type="checkbox" role="switch" id="fixRealWords" /></label>
+        <label class="slider" data-needs="fixRealWords"
+          ><span>Confidence needed</span><input type="range" id="realWordThreshold" min="0.5" max="1" step="0.01" /><output id="realWordThresholdValue"></output></label>
+        <label class="slider" data-needs="fixRealWords"
+          ><span>Words to look back</span><input type="range" id="delayedWords" min="0" max="3" step="1" /><output id="delayedWordsValue"></output></label>
+      </section>
+
+      <section>
+        <h2>What to leave alone</h2>
+        <label class="row"><span>Protect names</span><input type="checkbox" role="switch" id="protectProperNames" /></label>
+        <label class="row" data-needs="protectProperNames"
+          ><span>Fix obvious typos in single names</span><input type="checkbox" role="switch" id="fixObviousNameTypos"
+        /></label>
+        <label class="slider" data-needs="protectProperNames fixObviousNameTypos"
+          ><span>Confidence needed</span><input type="range" id="properNameThreshold" aria-label="Confidence needed for names" min="0.5" max="1" step="0.01" /><output id="properNameThresholdValue"></output></label>
+        <label class="stack"
+          ><span>Words to ignore</span><textarea id="ignoreList" rows="2" spellcheck="false" placeholder="One per line, or separated by commas"></textarea>
+        </label>
+        <div id="kept" hidden>
+          <p>Words you kept by undoing a fix</p>
+          <ul id="keptWords"></ul>
+        </div>
+      </section>
+
+      <section>
+        <label class="row"><span>Show each fix for a moment</span><input type="checkbox" role="switch" id="highlightFixes" /></label>
+      </section>
+    </div>
+
+    <footer id="fixCount">0 fixes this session</footer>
+    <script src="popup.js"></script>
+  </body>
+</html>

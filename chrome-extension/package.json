@@ -1,0 +1,23 @@
+{
+  "name": "flowfix-chrome",
+  "version": "0.1.0",
+  "description": "Local, context-aware typo and real-word auto-correction for text fields in Chrome.",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node esbuild.config.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && node esbuild.config.mjs",
+    "test": "vitest run",
+    "test:e2e": "npm run build && npm --prefix e2e ci && node e2e/run.mjs"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "@types/chrome": "^0.3.10",
+    "@types/node": "^26.6.12",
+    "esbuild": "^0.28.2",
+    "jsdom": "^29.1.1",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}

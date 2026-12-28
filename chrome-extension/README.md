@@ -1,0 +1,69 @@
+# FlowFix for Chrome
+
+Fixes typos and wrong words as you type in text fields on the web. The text goes to the FlowFix daemon on your own
+computer and nowhere else.
+
+## Load it
+
+1. Build it:
+
+   ```
+   npm install
+   npm run build
+   ```
+
+2. Open `chrome://extensions` and turn on **Developer mode**.
+3. Click **Load unpacked** and choose `chrome-extension/dist`.
+4. Start the daemon with `.\scripts\start-daemon.ps1`, then open the FlowFix popup. It should say **Online**.
+5. Reload tabs that were already open. Chrome only adds the extension to pages loaded after it.
+
+After a new build, press the reload arrow on the FlowFix card in `chrome://extensions` and reload your tabs.
+
+## What it does
+
+- **Space, comma or similar:** checks the word you finished, and the one to three words before it now that something follows them.
+- **Backspace within 8 seconds of a fix:** takes the fix back and remembers it. **Ctrl+Z** works too, with the limits below.
+- **Retyping a word by hand:** a likely typo repair is reported to the daemon so it can learn from it.
+
+It never reads password, email, address, number, payment or one-time-code fields, code editors, terminals, or
+anything with `spellcheck="false"`. In other fields it skips code, links, numbers, file names and full names.
+
+## How it is built
+
+| File | Job |
+|---|---|
+| `src/background.ts`, `router.ts`, `client.ts` | The service worker. The only part that contacts the daemon or writes settings |
+| `src/content.ts`, `controller.ts` | Finds the field being typed in and routes page events to it |
+| `src/eligibility.ts` | Which fields may be read at all |
+| `src/session.ts` | One field: what was typed, what to ask, what to change, what to undo |
+| `src/fields.ts`, `model.ts` | Reading and replacing text in form fields and rich editors |
+| `src/shared.ts` | Guards, windows, learning and wire types, bundled from `../obsidian-plugin/src` |
+
+`shared.ts` imports the plugin's source instead of copying it, so both clients follow the same rules. Building the
+extension therefore needs the `obsidian-plugin` folder next to it, but not its `node_modules`.
+
+Rich editors keep their own copy of the text. A replacement is first announced with a `beforeinput` event, which editors such as
+Slate carry out themselves. If nobody takes it, `execCommand("insertText")` makes the edit and joins the browser's undo history.
+
+## The daemon
+
+Requests come from `chrome-extension://edoihophemphcpaplfnflimocdnfmjom`. The `key` in `static/manifest.json` keeps that ID the same on
+every computer. Chrome sends this `Origin` on every POST and leaves it out of `GET /health`.
+
+## Tests
+
+```
+npm test            unit tests in jsdom
+npm run test:e2e    the built extension in your installed Chrome, with a stand-in daemon
+```
+
+The browser tests use a temporary profile and ports 18765 and up. They cover textarea, input, React, plain
+`contenteditable`, shadow DOM, Lexical, ProseMirror, Slate, Quill and Draft.js.
+
+## Known limits
+
+- **Ctrl+Z in ProseMirror and Quill** can remove the fix together with the words typed just before it, because those editors group
+  quick edits into one undo step. Backspace always takes back only the fix.
+- **Google Docs and similar canvas editors** do not expose their text, so FlowFix stays out.
+- **Editors that set `spellcheck="false"`** are skipped, even when they hold ordinary text.
+- **Closed shadow roots** cannot be reached by an extension.
