@@ -1,3 +1,5 @@
+import { readAttempts, type Attempts } from "./updates";
+
 export interface FlowFixSettings {
   enabled: boolean;
   daemonUrl: string;
@@ -17,6 +19,11 @@ export interface FlowFixSettings {
   ignoreList: string;
   /** Words the user rejected a non-word fix for. */
   rejectedWords: string[];
+  /** Install new releases of the plugin without asking. */
+  autoUpdateUI: boolean;
+  /** Install new releases of the active model without asking. Off, because they are large. */
+  autoUpdateModel: boolean;
+  updateAttempts: Attempts;
 }
 
 export const DEFAULT_SETTINGS: FlowFixSettings = {
@@ -34,6 +41,9 @@ export const DEFAULT_SETTINGS: FlowFixSettings = {
   syncVault: true,
   ignoreList: "",
   rejectedWords: [],
+  autoUpdateUI: true,
+  autoUpdateModel: false,
+  updateAttempts: {},
 };
 
 const clamp = (value: unknown, low: number, high: number, fallback: number): number =>
@@ -49,6 +59,9 @@ export function normalizeSettings(stored: unknown): FlowFixSettings {
   if (!isLoopbackUrl(s.daemonUrl)) s.daemonUrl = DEFAULT_SETTINGS.daemonUrl;
   s.daemonUrl = s.daemonUrl.replace(/\/+$/, "");
   if (!Array.isArray(s.rejectedWords)) s.rejectedWords = [];
+  if (typeof s.autoUpdateUI !== "boolean") s.autoUpdateUI = DEFAULT_SETTINGS.autoUpdateUI;
+  if (typeof s.autoUpdateModel !== "boolean") s.autoUpdateModel = DEFAULT_SETTINGS.autoUpdateModel;
+  s.updateAttempts = readAttempts(s.updateAttempts);
   return s;
 }
 

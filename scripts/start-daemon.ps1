@@ -3,7 +3,7 @@ param(
     [string]$Tier = "",
     [string]$Model = "",
     [string]$Arch = "",
-    [string]$Device = "cuda:0",
+    [string]$Device = "auto",
     [int]$Port = 8765
 )
 

@@ -1,6 +1,7 @@
 import {
   debounce,
   getAllTags,
+  Notice,
   parseFrontMatterAliases,
   Plugin,
   requestUrl,
@@ -12,7 +13,9 @@ import { DaemonClient, type Transport } from "./client";
 import { normalizeSettings, parseWordList, type FlowFixSettings } from "./config";
 import { createFlowFixEditor } from "./editor";
 import { Memory } from "./memory";
+import { reloadPlugin, writePluginFiles } from "./self-update";
 import { FlowFixSettingTab } from "./settings";
+import { UpdateController, type InstallOutcome } from "./updates";
 import { collectVocab, type NoteTerms } from "./vocab";
 
 const VOCAB_DEBOUNCE_MS = 10_000;
@@ -32,6 +35,7 @@ const transport: Transport = async (method, url, body) => {
 export default class FlowFixPlugin extends Plugin {
   declare settings: FlowFixSettings;
   client!: DaemonClient;
+  updates!: UpdateController;
   private readonly memory = new Memory();
   private statusBar!: HTMLElement;
   private statusDot!: HTMLElement;
@@ -64,6 +68,7 @@ export default class FlowFixPlugin extends Plugin {
         // The daemon may have restarted with nothing loaded.
         this.lastVocab = "";
         void this.syncVocab();
+        void this.updates.check();
       },
     );
     this.requestVocabSync = debounce(() => void this.syncVocab(), VOCAB_DEBOUNCE_MS, true);
@@ -103,10 +108,27 @@ export default class FlowFixPlugin extends Plugin {
     this.addCommand({ id: "toggle", name: "Turn corrections on or off", callback: () => void this.toggle() });
     this.settingTab = new FlowFixSettingTab(this);
     this.addSettingTab(this.settingTab);
+    this.updates = new UpdateController(
+      {
+        version: this.manifest.version,
+        auto: () => ({ ui: this.settings.autoUpdateUI, models: this.settings.autoUpdateModel }),
+        loadAttempts: () => this.settings.updateAttempts,
+        saveAttempts: (updateAttempts) => {
+          this.settings.updateAttempts = updateAttempts;
+          return this.saveSettings();
+        },
+        getUpdates: (force) => this.client.getUpdates(this.manifest.version, force),
+        install: (channel) => (channel === "ui" ? this.installUI() : this.client.installUpdate("model")),
+        notify: (text) => void new Notice(text),
+      },
+      () => this.settingTab?.paintUpdates(),
+      this.settingTab.models,
+    );
 
     // Wait for the vault index, or every existing note would count as a change.
     this.app.workspace.onLayoutReady(() => {
       this.client.start();
+      this.updates.start();
       this.registerEvent(this.app.metadataCache.on("changed", () => this.requestVocabSync()));
       this.registerEvent(this.app.vault.on("rename", () => this.requestVocabSync()));
       this.registerEvent(this.app.vault.on("delete", () => this.requestVocabSync()));
@@ -115,6 +137,7 @@ export default class FlowFixPlugin extends Plugin {
   }
 
   override onunload(): void {
+    this.updates.stop();
     this.settingTab?.models.stop();
     this.client.stop();
   }
@@ -136,6 +159,18 @@ export default class FlowFixPlugin extends Plugin {
     if (health?.vram_mb) parts.push(`${Math.round(health.vram_mb)} MB GPU memory`);
     if (latencyMs !== null) parts.push(`${Math.round(latencyMs)} ms`);
     return `${state === "loading" ? "Loading model" : "Connected"}: ${parts.filter(Boolean).join(", ")}`;
+  }
+
+  private async installUI(): Promise<InstallOutcome> {
+    const outcome = await this.client.installUpdate("ui_obsidian");
+    if (outcome.kind !== "done") return outcome;
+    try {
+      await writePluginFiles(this.app, this.manifest, outcome.reply);
+    } catch (error) {
+      return { kind: "failed", message: error instanceof Error ? error.message : String(error) };
+    }
+    const reloaded = await reloadPlugin(this.app, this.manifest.id);
+    return { kind: "done", reply: { ...outcome.reply, reload_required: !reloaded } };
   }
 
   private async toggle(): Promise<void> {

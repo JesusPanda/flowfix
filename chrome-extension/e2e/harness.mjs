@@ -61,7 +61,8 @@ async function startPages() {
 async function startDaemon() {
   // Set DAEMON_PORT to test against a real daemon that is already running there.
   if (process.env.DAEMON_PORT) return { requests: [], server: http.createServer() };
-  const daemon = { requests: [], allowed: EXTENSION_ORIGIN, delay: 5, models: { active: "medium", status: "ok", progress: "", freed_mb: 0 } };
+  const daemon = { requests: [], allowed: EXTENSION_ORIGIN, delay: 5, models: { active: "medium", status: "ok", progress: "", freed_mb: 0 }, modelVersion: "models-v1", latest: { ui: "0.1.0", models: "models-v1" } };
+  const update = (channel, current, latest) => ({ channel, current_version: current, latest_version: latest, latest_tag: channel === "ui" ? `v${latest}` : latest, update_available: current !== latest, published_at: null, release_notes: "" });
   const tier = (id, params_m, disk_mb) => {
     const active = id === daemon.models.active;
     return { id, label: id, params_m, disk_mb, vram_mb: disk_mb, installed: active, active, description: `About ${id}` };
@@ -103,6 +104,24 @@ async function startDaemon() {
       void switchTo(body.tier);
       return reply(202, { ok: true, active_tier: daemon.models.active, status: "downloading", progress: daemon.models.progress });
     }
+    const { pathname, searchParams } = new URL(request.url, "http://daemon");
+    if (pathname === "/updates") {
+      return reply(200, {
+        checked_at: new Date().toISOString(),
+        ui: update("ui", searchParams.get("client_version"), daemon.latest.ui),
+        models: { ...update("models", daemon.modelVersion, daemon.latest.models), active_tier: daemon.models.active },
+      });
+    }
+    if (request.url === "/updates/install" && body.target === "model") {
+      Object.assign(daemon.models, { status: "downloading", progress: `Downloading ${daemon.latest.models}…` });
+      void switchTo(daemon.models.active).then(() => (daemon.modelVersion = daemon.latest.models));
+      return reply(202, { ok: true, active_tier: daemon.models.active, status: "downloading", progress: daemon.models.progress });
+    }
+    if (request.url === "/updates/install" && body.target === "ui_chrome") {
+      const manifest = join(out, "extension", "manifest.json");
+      await writeFile(manifest, (await readFile(manifest, "utf8")).replace(/"version": "[^"]+"/, `"version": "${daemon.latest.ui}"`));
+      return reply(200, { ok: true, target: "ui_chrome", tag: `v${daemon.latest.ui}`, version: daemon.latest.ui, reload_required: true });
+    }
     if (request.url === "/correct") {
       return reply(200, { doc_version: body.doc_version, latency_ms: 1, ...decide(body.target_word, body.text_after, "space") });
     }
@@ -124,6 +143,11 @@ export async function startAll() {
   const extension = await prepareExtension();
   const [pages, daemon] = [await startPages(), await startDaemon()];
   const browser = await puppeteer.launch({ executablePath: CHROME, pipe: true, enableExtensions: [extension], headless: !process.env.HEADED });
+  // As for everybody who loads an unpacked extension. Without it, Chrome disables the extension when it reloads.
+  const settings = await browser.newPage();
+  await settings.goto("chrome://extensions");
+  await settings.evaluate(() => chrome.developerPrivate.updateProfileConfiguration({ inDeveloperMode: true }));
+  await settings.close();
   const stop = async () => {
     await browser.close();
     pages.server.close();

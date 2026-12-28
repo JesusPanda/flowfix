@@ -126,6 +126,38 @@ export interface SelectModelResponse {
   vram_mb?: number | null;
 }
 
+export interface UpdateInfo {
+  channel: "ui" | "models";
+  current_version: string;
+  latest_version: string;
+  latest_tag: string;
+  update_available: boolean;
+  published_at: string | null;
+  release_notes: string;
+}
+
+export interface UpdatesResponse {
+  checked_at: string;
+  /** GitHub could not be reached. `update_available` is then false on both channels. */
+  error?: string;
+  ui: UpdateInfo;
+  models: UpdateInfo & { active_tier: ModelTier };
+}
+
+export type InstallTarget = "ui_obsidian" | "ui_chrome" | "model";
+export const PLUGIN_FILES = ["main.js", "styles.css", "manifest.json"] as const;
+
+/** For `model`, the daemon answers as it does for `POST /models/select`. */
+export interface InstallReply {
+  ok: boolean;
+  target: InstallTarget;
+  tag: string;
+  version: string;
+  /** Only for `ui_obsidian`. */
+  files?: Partial<Record<(typeof PLUGIN_FILES)[number], string>>;
+  reload_required?: boolean;
+}
+
 export function errorTypeOf(decision: Decision): ErrorType {
   if (decision.error_type === "non_word" || decision.error_type === "real_word") return decision.error_type;
   // Unknown reasons are judged by the stricter real-word threshold.

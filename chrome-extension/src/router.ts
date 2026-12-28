@@ -1,9 +1,10 @@
 import { DaemonClient, type SessionStore } from "./client";
 import { normalizeSettings, type Settings } from "./config";
 import type { PageMessage, PopupMessage, Status } from "./messages";
-import { parseWordList } from "./shared";
+import { CHECK_INTERVAL_MS, parseWordList, readAttempts, UpdateController } from "./shared";
 
 const VOCAB_DEBOUNCE_MS = 2000;
+const UPDATE_ALARM = "check-updates";
 
 /** Wires the service worker: the only part of the extension that contacts the daemon or writes settings. */
 export function startBackground(api: typeof chrome, fetcher: typeof fetch): DaemonClient {
@@ -31,14 +32,61 @@ export function startBackground(api: typeof chrome, fetcher: typeof fetch): Daem
   const addToCount = (delta: number): Promise<void> =>
     oneAtATime(async () => store.set("fixCount", Math.max(0, (await store.get("fixCount", 0)) + delta)));
 
-  const client = new DaemonClient(fetcher, store, async () => ({
-    vault: "Browser",
-    titles: [],
-    aliases: [],
-    headings: [],
-    tags: [],
-    custom: parseWordList((await readSettings()).ignoreList).filter((w) => w.length >= 2 && w.length <= 80),
-  }));
+  const client = new DaemonClient(
+    fetcher,
+    store,
+    async () => ({
+      vault: "Browser",
+      titles: [],
+      aliases: [],
+      headings: [],
+      tags: [],
+      custom: parseWordList((await readSettings()).ignoreList).filter((w) => w.length >= 2 && w.length <= 80),
+    }),
+    () => void checkUpdates(false),
+  );
+
+  const { version } = api.runtime.getManifest();
+  const updates = new UpdateController(
+    {
+      version,
+      auto: async () => {
+        const { autoUpdateUI, autoUpdateModel } = await readSettings();
+        return { ui: autoUpdateUI, models: autoUpdateModel };
+      },
+      loadAttempts: async () => readAttempts((await api.storage.local.get("updateAttempts")).updateAttempts),
+      saveAttempts: (updateAttempts) => api.storage.local.set({ updateAttempts }),
+      getUpdates: (force) => client.getUpdates(version, force),
+      install: async (channel) => {
+        if (channel === "models") return client.installUpdate("model");
+        const outcome = await client.installUpdate("ui_chrome");
+        // The daemon has replaced the files on disk. In turn, so that no settings change is cut off.
+        if (outcome.kind === "done") await oneAtATime(async () => api.runtime.reload());
+        return outcome;
+      },
+    },
+    () => {},
+  );
+
+  /** The worker starts many times a day, so unless it is `due`, only a new daemon or a long pause leads to a check. */
+  async function checkUpdates(due: boolean): Promise<void> {
+    const instance = client.health?.instance_id ?? null;
+    const last = await store.get<{ at: number; instance: string | null }>("updatesChecked", { at: 0, instance: null });
+    if (!due && last.instance === instance && Date.now() - last.at < CHECK_INTERVAL_MS) return;
+    await updates.check();
+    if (updates.updates) await store.set("updatesChecked", { at: Date.now(), instance });
+  }
+
+  // Creating the alarm again would restart its period, and it would never go off.
+  void api.alarms.get(UPDATE_ALARM).then((alarm) => {
+    if (!alarm) void api.alarms.create(UPDATE_ALARM, { periodInMinutes: CHECK_INTERVAL_MS / 60_000 });
+  });
+  api.alarms.onAlarm.addListener(({ name }) => {
+    if (name === UPDATE_ALARM) void checkUpdates(true);
+  });
+  // Without a listener, Chrome would not start the worker on these events.
+  api.runtime.onStartup.addListener(() => void client.check());
+  api.runtime.onInstalled.addListener(() => void client.check());
 
   let vocabTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -71,6 +119,11 @@ export function startBackground(api: typeof chrome, fetcher: typeof fetch): Daem
     }
     if (message.type === "models") return client.getModels();
     if (message.type === "select-model") return client.selectModel(message.tier, message.deleteOthers);
+    if (message.type === "get-updates") {
+      await updates.check(message.force);
+      return updates.updates;
+    }
+    if (message.type === "install-update") return updates.request(message.channel);
     if (message.type === "status") {
       if (message.recheck || client.state === "connecting") await client.check();
       const status: Status = {

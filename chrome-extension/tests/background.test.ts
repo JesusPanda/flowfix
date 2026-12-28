@@ -15,9 +15,14 @@ function area() {
   return { data, get: async (key: string) => ({ [key]: structuredClone(data[key]) }), set: async (values: object) => void Object.assign(data, structuredClone(values)) };
 }
 
-function rig() {
-  const local = area();
+const MINUTES_6H = 360;
+/** `stored` and `version` are what a restarted worker would find. */
+function rig({ local = area(), version = "0.1.0", alarm = undefined as object | undefined } = {}) {
   const session = area();
+  const on: Record<string, (event?: any) => void> = {};
+  const event = (name: string) => ({ addListener: (l: (event?: any) => void) => void (on[name] = l) });
+  const reload = vi.fn();
+  const createAlarm = vi.fn(async () => {});
   const calls: { method: string; path: string; body: any; init: RequestInit }[] = [];
   const answers: Record<string, () => Response | Promise<Response>> = {};
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
@@ -29,21 +34,26 @@ function rig() {
       id: ID,
       getURL: (path: string) => `chrome-extension://${ID}/${path}`,
       onMessage: { addListener: (l: typeof listener) => (listener = l) },
+      getManifest: () => ({ version }),
+      onStartup: event("startup"),
+      onInstalled: event("installed"),
+      reload,
     },
+    alarms: { get: async () => alarm, create: createAlarm, onAlarm: event("alarm") },
     storage: { local, session },
   } as unknown as typeof chrome;
   const fetcher = (async (url: string, init: RequestInit) => {
     const path = url.slice(DAEMON_URL.length);
     calls.push({ method: init.method!, path, body: init.body ? JSON.parse(init.body as string) : null, init });
-    return (answers[path] ?? (() => json({ ok: true })))();
+    return (answers[path] ?? answers[path.split("?")[0]!] ?? (() => json({ ok: true })))();
   }) as typeof fetch;
   startBackground(api, fetcher);
   const send = <T>(message: unknown, sender: unknown = PAGE): Promise<T> =>
     new Promise((resolve, reject) => {
       if (!listener(message, sender, resolve as (value: unknown) => void)) reject(new Error("not handled"));
     });
-  const paths = (path: string) => calls.filter((c) => c.path === path);
-  return { local, session, calls, answers, json, send, paths };
+  const paths = (path: string) => calls.filter((c) => c.path === path || c.path.startsWith(`${path}?`));
+  return { local, session, calls, answers, json, send, paths, on, reload, createAlarm };
 }
 
 beforeEach(() => void vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] }));
@@ -52,7 +62,7 @@ afterEach(() => void vi.useRealTimers());
 describe("manifest", () => {
   it("asks for little and only reaches the local daemon", () => {
     expect(manifest.manifest_version).toBe(3);
-    expect(manifest.permissions).toEqual(["storage", "activeTab"]);
+    expect(manifest.permissions).toEqual(["storage", "activeTab", "alarms"]);
     expect(manifest.host_permissions).toEqual([`${DAEMON_URL}/*`]);
     expect(manifest).not.toHaveProperty("externally_connectable");
     expect(manifest).not.toHaveProperty("web_accessible_resources");
@@ -176,6 +186,132 @@ describe("models", () => {
     expect(await send({ type: "models" }, PAGE)).toBeNull();
     expect(await send(select, PAGE)).toBeNull();
     expect(calls).toEqual([]);
+  });
+});
+
+describe("updates", () => {
+  const info = (channel: "ui" | "models", current: string, latest: string) => ({
+    channel, current_version: current, latest_version: latest, latest_tag: channel === "ui" ? `v${latest}` : latest,
+    update_available: current !== latest, published_at: null, release_notes: "",
+  });
+  const available = (ui = "0.1.0", models = "models-v1") => ({
+    checked_at: "2026-12-28T17:25:00Z",
+    ui: info("ui", "0.1.0", ui),
+    models: { ...info("models", "models-v1", models), active_tier: "medium" },
+  });
+  const CHECK = { type: "get-updates", force: true };
+  const targets = (r: ReturnType<typeof rig>) => r.paths("/updates/install").map((c) => c.body);
+  function updateRig(found: object, options: Parameters<typeof rig>[0] = {}) {
+    const r = rig(options);
+    r.answers["/updates"] = () => r.json(found);
+    r.answers["/updates/install"] = () =>
+      targets(r).at(-1).target === "ui_chrome"
+        ? r.json({ ok: true, target: "ui_chrome", tag: "v0.1.1", version: "0.1.1", reload_required: true })
+        : r.json({ ok: true, active_tier: "medium", status: "downloading", progress: "Downloading" }, 202);
+    return r;
+  }
+  const settle = () => vi.advanceTimersByTimeAsync(0);
+
+  it("asks with its own version and returns what the daemon found", async () => {
+    const r = updateRig(available());
+    expect(await r.send(CHECK, POPUP)).toEqual(available());
+    expect(r.paths("/updates")[0]!.path).toBe("/updates?client_version=0.1.0&force=true");
+    expect(targets(r)).toEqual([]);
+    expect(r.reload).not.toHaveBeenCalled();
+  });
+
+  it("installs a new UI by itself and reloads, without touching the model", async () => {
+    const r = updateRig(available("0.1.1", "models-v2"));
+    await r.send(CHECK, POPUP);
+    expect(targets(r)).toEqual([{ target: "ui_chrome" }]);
+    expect(r.reload).toHaveBeenCalledTimes(1);
+    expect(r.paths("/models/select")).toEqual([]);
+    expect(r.local.data.updateAttempts).toEqual({ ui: "v0.1.1" });
+  });
+
+  it("does not try the same release again after a reload that changed nothing", async () => {
+    const first = updateRig(available("0.1.1"));
+    await first.send(CHECK, POPUP);
+    const second = updateRig(available("0.1.1"), { local: first.local });
+    second.on.installed!();
+    await settle();
+    await second.send(CHECK, POPUP);
+    expect(second.paths("/updates").length).toBeGreaterThan(0);
+    expect(targets(second)).toEqual([]);
+    expect(second.reload).not.toHaveBeenCalled();
+    const third = updateRig(available("0.1.2"), { local: first.local });
+    await third.send(CHECK, POPUP);
+    expect(targets(third)).toEqual([{ target: "ui_chrome" }]);
+  });
+
+  it("does not reload when the install failed", async () => {
+    const r = updateRig(available("0.1.1"));
+    r.answers["/updates/install"] = () => r.json({ ok: false, detail: "RuntimeError: no zip" }, 500);
+    await r.send(CHECK, POPUP);
+    await r.send(CHECK, POPUP);
+    expect(targets(r)).toHaveLength(1);
+    expect(r.reload).not.toHaveBeenCalled();
+    expect(await r.send({ type: "install-update", channel: "ui" }, POPUP)).toEqual({ kind: "failed", message: "RuntimeError: no zip" });
+  });
+
+  it("waits for a click before updating the model, unless allowed", async () => {
+    const r = updateRig(available("0.1.0", "models-v2"));
+    await r.send(CHECK, POPUP);
+    expect(targets(r)).toEqual([]);
+    expect(await r.send({ type: "install-update", channel: "models" }, POPUP)).toEqual({ kind: "started", progress: "Downloading" });
+    expect(targets(r)).toEqual([{ target: "model" }]);
+
+    const auto = updateRig(available("0.1.0", "models-v2"));
+    await auto.send({ type: "update-settings", patch: { autoUpdateModel: true } }, POPUP);
+    await auto.send(CHECK, POPUP);
+    await auto.send(CHECK, POPUP);
+    expect(targets(auto)).toEqual([{ target: "model" }]);
+    expect([r.reload, auto.reload].map((f) => f.mock.calls.length)).toEqual([0, 0]);
+  });
+
+  it("leaves the UI alone when its toggle is off", async () => {
+    const r = updateRig(available("0.1.1"));
+    await r.send({ type: "update-settings", patch: { autoUpdateUI: false } }, POPUP);
+    await r.send(CHECK, POPUP);
+    expect(targets(r)).toEqual([]);
+    await r.send({ type: "install-update", channel: "ui" }, POPUP);
+    expect(targets(r)).toEqual([{ target: "ui_chrome" }]);
+    expect(r.reload).toHaveBeenCalledTimes(1);
+  });
+
+  it("never lets a page or another extension check or install", async () => {
+    const r = updateRig(available("0.1.1", "models-v2"));
+    expect(await r.send(CHECK, PAGE)).toBeNull();
+    expect(await r.send({ type: "install-update", channel: "ui" }, PAGE)).toBeNull();
+    expect(await r.send({ type: "install-update", channel: "models" }, PAGE)).toBeNull();
+    await expect(r.send(CHECK, { id: "other" })).rejects.toThrow("not handled");
+    expect(r.calls).toEqual([]);
+    expect(r.reload).not.toHaveBeenCalled();
+  });
+
+  it("checks on startup, for a new daemon and every 6 hours, but not each time the worker wakes", async () => {
+    const r = updateRig(available());
+    await settle();
+    expect(r.createAlarm).toHaveBeenCalledWith("check-updates", { periodInMinutes: MINUTES_6H });
+    r.on.startup!();
+    await settle();
+    expect(r.paths("/updates").map((c) => c.path)).toEqual(["/updates?client_version=0.1.0&force=false"]);
+    await r.send({ type: "status", recheck: true }, POPUP);
+    await settle();
+    expect(r.paths("/updates")).toHaveLength(1);
+    r.answers["/health"] = () => r.json({ ...HEALTH, instance_id: "b" });
+    await r.send({ type: "status", recheck: true }, POPUP);
+    await settle();
+    expect(r.paths("/updates")).toHaveLength(2);
+    r.on.alarm!({ name: "check-updates" });
+    await settle();
+    expect(r.paths("/updates")).toHaveLength(3);
+  });
+
+  it("does not restart the period of an alarm that is already set", async () => {
+    const r = updateRig(available(), { alarm: { name: "check-updates" } });
+    await settle();
+    expect(r.createAlarm).not.toHaveBeenCalled();
   });
 });
 

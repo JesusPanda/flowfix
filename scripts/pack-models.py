@@ -76,7 +76,7 @@ def zip_checkpoint(ckpt_dir: Path, out_zip: Path) -> float:
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--tag", default="v0.1.0")
+    p.add_argument("--tag", default="models-v1")
     p.add_argument("--repo", default="JesusPanda/flowfix")
     p.add_argument("--upload", action="store_true", help="Create/update GitHub release and upload model zips")
     p.add_argument("--fetch-missing", action="store_true", help="Download missing tiers from existing release before repacking")

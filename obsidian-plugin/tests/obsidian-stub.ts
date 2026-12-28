@@ -25,6 +25,10 @@ export class Notice {
   }
 }
 
+export let apiVersionOk = true;
+export const setApiVersionOk = (ok: boolean): void => void (apiVersionOk = ok);
+export const requireApiVersion = (): boolean => apiVersionOk;
+
 /** The few helpers Obsidian adds to elements that the settings use. */
 const el = <T extends HTMLElement>(node: T): T =>
   Object.assign(node, {
@@ -80,6 +84,7 @@ export class Plugin {
   extensions: unknown[] = [];
   tabs: any[] = [];
   status: any;
+  manifest = { id: "flowfix", version: "0.1.0", dir: ".obsidian/plugins/flowfix" };
   constructor(public app: any, public stored: unknown = null) {}
   loadData = async () => this.stored;
   saveData = async (data: unknown) => void (this.stored = structuredClone(data));

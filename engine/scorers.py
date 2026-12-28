@@ -13,10 +13,12 @@ from transformers import AutoModelForMaskedLM, AutoTokenizer
 
 
 def get_vram_mb(device: str) -> float:
-    if not device.startswith("cuda"):
-        return 0.0
-    idx = int(device.split(":")[1]) if ":" in device else 0
-    return torch.cuda.memory_allocated(idx) / (1024.0 * 1024.0)
+    if device.startswith("cuda") and torch.cuda.is_available():
+        idx = int(device.split(":")[1]) if ":" in device else 0
+        return torch.cuda.memory_allocated(idx) / (1024.0 * 1024.0)
+    if device == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "current_allocated_memory"):
+        return torch.mps.current_allocated_memory() / (1024.0 * 1024.0)
+    return 0.0
 
 
 def free_gpu_memory(device: str) -> None:
@@ -26,6 +28,10 @@ def free_gpu_memory(device: str) -> None:
         with torch.cuda.device(idx):
             torch.cuda.empty_cache()
             torch.cuda.synchronize()
+    elif device == "mps" and hasattr(torch, "mps"):
+        torch.mps.empty_cache()
+        if hasattr(torch.mps, "synchronize"):
+            torch.mps.synchronize()
 
 
 class BaseContextScorer(ABC):
@@ -57,6 +63,8 @@ class BaseContextScorer(ABC):
         )
         if self.device.startswith("cuda"):
             torch.cuda.synchronize(self.device)
+        elif self.device == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "synchronize"):
+            torch.mps.synchronize()
 
     def unload(self) -> None:
         for attr in ("model", "tokenizer"):

@@ -195,7 +195,12 @@ class TwoTowerScorer(BaseContextScorer):
         meta = json.loads((ckpt / "ranker_config.json").read_text(encoding="utf-8"))
         self.backbone_id = meta["backbone_id"]
         self.tokenizer = AutoTokenizer.from_pretrained(str(ckpt), local_files_only=True)
-        load_dtype = torch.bfloat16 if device.startswith("cuda") else torch.float32
+        if device.startswith("cuda"):
+            load_dtype = torch.bfloat16
+        elif device == "mps":
+            load_dtype = torch.float16
+        else:
+            load_dtype = torch.float32
         backbone_cfg = None
         if (ckpt / "config.json").exists():
             backbone_cfg = AutoConfig.from_pretrained(str(ckpt), local_files_only=True)
@@ -211,6 +216,8 @@ class TwoTowerScorer(BaseContextScorer):
         self.model.to(device=device, dtype=load_dtype).eval()
         if device.startswith("cuda"):
             torch.cuda.synchronize(device)
+        elif device == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "synchronize"):
+            torch.mps.synchronize()
         self.load_time_s = time.perf_counter() - t0
         self.vram_mb = get_vram_mb(device)
         self.param_count_m = sum(p.numel() for p in self.model.parameters()) / 1e6
@@ -257,14 +264,42 @@ class TwoTowerScorer(BaseContextScorer):
 
         ctx_vec, mask_lp = self.model.encode_context(enc["input_ids"], enc["attention_mask"], m_idx)
 
-        # Gather MLM log-prob per candidate (single token exact; multi-token uses first token + mild penalty)
-        mlm_lps: List[float] = []
-        for c in candidates:
+        # Gather MLM log-prob per candidate:
+        # - Single-token candidates: instant lookup from the 1-mask forward pass.
+        # - Multi-token valid candidates (e.g. "don't", "I'm", "it's", "every time", "compromising"):
+        #   true multi-mask scoring (one fast batched pass per distinct token length) so contractions
+        #   and longer words are NEVER penalized for splitting into 2 subwords!
+        # - Unknown non-word originals: OOV floor so accidental subword prefixes (e.g. "com" in "comprosoming")
+        #   never beat genuine words.
+        mlm_lps: List[float] = [-14.0] * len(candidates)
+        multi_by_len: Dict[int, List[Tuple[int, List[int]]]] = {}
+        for idx_c, c in enumerate(candidates):
+            if c.is_original and not is_known:
+                mlm_lps[idx_c] = -14.0
+                continue
             ids = self._encode_word(c.word, need_space)
             if len(ids) == 1:
-                mlm_lps.append(float(mask_lp[0, ids[0]].item()))
+                mlm_lps[idx_c] = float(mask_lp[0, ids[0]].item())
+            elif 2 <= len(ids) <= 4:
+                multi_by_len.setdefault(len(ids), []).append((idx_c, ids))
             else:
-                mlm_lps.append(float(mask_lp[0, ids[0]].item()) - 0.6 * (len(ids) - 1))
+                mlm_lps[idx_c] = float(mask_lp[0, ids[0]].item()) - 0.6 * max(0, len(ids) - 1)
+
+        if multi_by_len:
+            left_ids = self.tokenizer.encode(left, add_special_tokens=False)[-110:]
+            right_ids = self.tokenizer.encode((sep_r + right) if right else "", add_special_tokens=False)[:110]
+            bos = [self.tokenizer.cls_token_id] if self.tokenizer.cls_token_id is not None else ([self.tokenizer.bos_token_id] if self.tokenizer.bos_token_id is not None else [])
+            eos = [self.tokenizer.sep_token_id] if self.tokenizer.sep_token_id is not None else ([self.tokenizer.eos_token_id] if self.tokenizer.eos_token_id is not None else [])
+            for tok_len, group in multi_by_len.items():
+                seq = bos + left_ids + [self.mask_token_id] * tok_len + right_ids + eos
+                start_pos = len(bos) + len(left_ids)
+                m_input = torch.tensor([seq], dtype=torch.long, device=self.device)
+                m_attn = torch.ones_like(m_input)
+                m_logits = self.model.backbone(input_ids=m_input, attention_mask=m_attn).logits[0].float()
+                m_logp = F.log_softmax(m_logits[start_pos : start_pos + tok_len], dim=-1)
+                for idx_c, ids in group:
+                    lp = sum(float(m_logp[j, tid].item()) for j, tid in enumerate(ids))
+                    mlm_lps[idx_c] = lp / (tok_len ** 0.65)
 
         orig_mlm = mlm_lps[0]
         for i, c in enumerate(candidates):

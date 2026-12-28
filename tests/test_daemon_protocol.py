@@ -173,6 +173,16 @@ def run_all_tests(arch: str = "mlm", model: str = "jhu-clsp/ettin-encoder-17m", 
     assert [t["id"] for t in mdata["tiers"]] == ["small", "medium", "large"]
     assert client.post("/models/select", json={"tier": "giant"}).status_code == 422
     print("[PASS] /models catalog & /models/select validation")
+
+    # 8. /updates dual-channel endpoint (UI v* vs Models models-v*)
+    gu = client.get("/updates", params={"client_version": "0.1.0"})
+    assert gu.status_code == 200
+    udata = gu.json()
+    assert udata["ui"]["channel"] == "ui"
+    assert udata["models"]["channel"] == "models"
+    assert "update_available" in udata["ui"] and "update_available" in udata["models"]
+    assert client.post("/updates/install", json={"target": "invalid"}).status_code == 422
+    print("[PASS] /updates dual-channel check (UI vs Models):", udata["ui"]["latest_tag"], "/", udata["models"]["latest_tag"])
     print("\nALL DAEMON PROTOCOL TESTS PASSED!")
 
 

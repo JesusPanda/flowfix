@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { EXTENSION_ORIGIN, out, startAll } from "./harness.mjs";
 
 // Without arguments, runs every group at once in its own process. `node e2e/run.mjs slate general` runs those groups here.
-const GROUPS = [["textarea", "input"], ["react", "plain"], ["shadow", "general"], ["lexical", "prosemirror"], ["slate", "quill"], ["draft"]];
+const GROUPS = [["textarea", "input"], ["react", "plain"], ["shadow", "general"], ["lexical", "prosemirror"], ["slate", "quill"], ["draft", "update"]];
 if (process.argv.length < 3) {
   const runs = GROUPS.map(
     (group, shard) =>
@@ -43,7 +43,7 @@ async function test(name, body) {
     failures++;
     console.log(`FAIL ${name}\n     ${String(error.message).replaceAll("\n", "\n     ")}`);
   } finally {
-    await context.close();
+    if (!context.isClosed()) await context.close();
   }
 }
 
@@ -69,7 +69,7 @@ async function press(page, key, modifier) {
 const feedback = () => daemon.requests.filter((r) => r.path === "/feedback").map((r) => r.body);
 
 const singleLine = new Set(["input"]);
-for (const editor of groups.filter((g) => g !== "general" && g !== "real")) {
+for (const editor of groups.filter((g) => !["general", "update"].includes(g) && g !== "real")) {
   await test(`${editor}: fixes a typo at the space and keeps the caret`, async (page) => {
     await open(page, editor);
     await type(page, "I saw teh ");
@@ -272,6 +272,47 @@ await test("a daemon that refuses the origin is reported as blocked", async (pag
   await page.screenshot({ path: join(out, "popup-blocked.png"), fullPage: true });
   daemon.allowed = EXTENSION_ORIGIN;
   await page.waitForFunction(() => document.body.dataset.state === "online", { timeout: 5000 });
+});
+}
+
+if (groups.includes("update")) {
+await test("the popup updates the model without touching the UI", async (page) => {
+  await page.setViewport({ width: 320, height: 700, deviceScaleFactor: 2 });
+  daemon.requests.length = 0;
+  daemon.latest.models = "models-v2";
+  const status = (text) => page.waitForFunction((t) => document.getElementById("updateModelStatus").textContent.includes(t), { timeout: 6000 }, text);
+  await page.goto(`${EXTENSION_ORIGIN}/popup.html`);
+  await status("Update available: models-v2");
+  await page.screenshot({ path: join(out, "popup-update.png"), fullPage: true });
+  assert.equal(await page.$eval("#updateUI", (e) => e.hidden), true);
+  await page.click("#updateModel");
+  await status("Downloading models-v2…");
+  await page.screenshot({ path: join(out, "popup-update-busy.png"), fullPage: true });
+  await status("models-v2 (up to date)");
+  assert.deepEqual(daemon.requests.filter((r) => r.method === "POST" && /install|select/.test(r.path)).map((r) => r.body), [{ target: "model" }]);
+});
+
+// Last, because it restarts the extension under every open page.
+await test("a new UI installs itself once, and the extension restarts with it", async (page) => {
+  daemon.requests.length = 0;
+  daemon.latest.ui = "0.1.1";
+  const installs = () => daemon.requests.filter((r) => r.path === "/updates/install").map((r) => r.body);
+  await page.goto(`${EXTENSION_ORIGIN}/popup.html`);
+  // The new worker reports its new version without being asked.
+  for (let i = 0; i < 50 && !daemon.requests.some((r) => r.path.includes("client_version=0.1.1")); i++) await sleep(100);
+  assert.ok(page.isClosed(), "Chrome closes the pages of an extension that restarts");
+  assert.ok(daemon.requests.some((r) => r.path.includes("client_version=0.1.1")), "restarted with the new version");
+  assert.deepEqual(installs(), [{ target: "ui_chrome" }]);
+  const popup = await browser.newPage();
+  await popup.goto(`${EXTENSION_ORIGIN}/popup.html`);
+  await popup.waitForFunction(() => document.getElementById("updateUIStatus").textContent === "v0.1.1 (up to date)", { timeout: 5000 });
+  await popup.close();
+  const editor = await browser.newPage();
+  await open(editor, "textarea");
+  await type(editor, "I saw teh ");
+  await expectText(editor, "I saw the ");
+  await editor.close();
+  assert.deepEqual(installs(), [{ target: "ui_chrome" }]);
 });
 }
 

@@ -1,5 +1,5 @@
 import type { Settings } from "./config";
-import type { BatchRequest, CorrectRequest, Feedback, HealthResponse, ModelTier } from "./shared";
+import type { BatchRequest, Channel, CorrectRequest, Feedback, HealthResponse, ModelTier } from "./shared";
 
 /** `blocked`: the daemon runs but refuses this extension's Origin. */
 export type DaemonState = "connecting" | "online" | "loading" | "offline" | "blocked";
@@ -20,7 +20,11 @@ export type PopupMessage =
   /** Answered with `ModelsResponse | null`. */
   | { type: "models" }
   /** Answered with `SelectOutcome`. The popup follows a long switch itself, because Chrome may stop the worker. */
-  | { type: "select-model"; tier: ModelTier; deleteOthers: boolean };
+  | { type: "select-model"; tier: ModelTier; deleteOthers: boolean }
+  /** Also installs what the user allowed. Answered with `UpdatesResponse | null`. */
+  | { type: "get-updates"; force: boolean }
+  /** Answered with `InstallOutcome`, unless it was the UI: then the extension restarts. */
+  | { type: "install-update"; channel: Channel };
 
 export interface CorrectionReply {
   reply: unknown;

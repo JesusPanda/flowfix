@@ -1,14 +1,19 @@
 import type { CorrectionReply, DaemonState } from "./messages";
 import {
+  readInstall,
   readModels,
   readSelection,
+  readUpdates,
   type Feedback,
   type HealthResponse,
+  type InstallOutcome,
+  type InstallTarget,
   type ModelsApi,
   type ModelsResponse,
   type ModelTier,
   type SelectModelRequest,
   type SelectOutcome,
+  type UpdatesResponse,
   type VaultVocab,
 } from "./shared";
 
@@ -17,6 +22,8 @@ export const DAEMON_URL = "http://127.0.0.1:8765";
 
 const CORRECTION_TIMEOUT_MS = 1500;
 const SLOW_TIMEOUT_MS = 10_000;
+/** The daemon waits for GitHub. Chrome stops a worker whose fetch goes unanswered for 30 s, so give up before that. */
+const UPDATE_TIMEOUT_MS = 25_000;
 const MAX_IN_FLIGHT = 3;
 const HEALTH_INTERVAL_MS = 30_000;
 const MIN_BACKOFF_MS = 2_000;
@@ -51,6 +58,8 @@ export class DaemonClient implements ModelsApi {
     private readonly fetcher: typeof fetch,
     private readonly store: SessionStore,
     private readonly vocab: () => Promise<VaultVocab>,
+    /** The daemon was checked and is ready. Runs after every such check, not only the first. */
+    private readonly onReady: () => void,
   ) {}
 
   async correction(path: "/correct" | "/correct-batch", body: unknown): Promise<CorrectionReply> {
@@ -128,6 +137,28 @@ export class DaemonClient implements ModelsApi {
     }
   }
 
+  /** Null if the daemon is unreachable or too old. */
+  async getUpdates(version: string, force = false): Promise<UpdatesResponse | null> {
+    try {
+      const query = new URLSearchParams({ client_version: version, force: String(force) });
+      const { status, json } = await this.send("GET", `/updates?${query}`, undefined, UPDATE_TIMEOUT_MS);
+      return readUpdates(status, json);
+    } catch {
+      return null;
+    }
+  }
+
+  /** Never changes anything but `target`. */
+  async installUpdate(target: InstallTarget): Promise<InstallOutcome> {
+    try {
+      const { status, json } = await this.send("POST", "/updates/install", { target }, UPDATE_TIMEOUT_MS);
+      return readInstall(target, status, json);
+    } catch (error) {
+      if (!isTimeout(error)) return { kind: "failed", message: "The daemon did not answer." };
+      return target === "model" ? { kind: "started", progress: "" } : { kind: "failed", message: "The download took too long." };
+    }
+  }
+
   private async runCheck(): Promise<void> {
     this.healthAt = Date.now();
     let health: HealthResponse | null = null;
@@ -156,6 +187,7 @@ export class DaemonClient implements ModelsApi {
       }
     }
     this.setOnline();
+    this.onReady();
     await this.flushFeedback();
   }
 

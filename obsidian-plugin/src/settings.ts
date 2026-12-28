@@ -2,6 +2,7 @@ import { Notice, PluginSettingTab, type Setting, type SettingDefinition, type Se
 import { DEFAULT_SETTINGS, isLoopbackUrl, type FlowFixSettings } from "./config";
 import type FlowFixPlugin from "./main";
 import { isTier, ModelSwitcher, TIERS } from "./models";
+import type { Channel } from "./updates";
 
 type Key = Extract<keyof FlowFixSettings, string>;
 
@@ -16,13 +17,18 @@ export class FlowFixSettingTab extends PluginSettingTab {
   /** Lives as long as the plugin, so a download goes on and reports back after the settings are closed. */
   readonly models: ModelSwitcher;
   private paintModel: (() => void) | null = null;
+  private readonly updatePaints = new Set<() => void>();
   private daemonKey = "";
 
   constructor(private readonly plugin: FlowFixPlugin) {
     super(plugin.app, plugin);
     this.models = new ModelSwitcher(
       plugin.client,
-      () => this.paintModel?.(),
+      () => {
+        this.paintModel?.();
+        // A model update reports its progress through the switcher.
+        this.paintUpdates();
+      },
       () => plugin.client.reconnect(),
     );
   }
@@ -36,6 +42,10 @@ export class FlowFixSettingTab extends PluginSettingTab {
     if (key === this.daemonKey) return;
     this.daemonKey = key;
     void this.models.refresh();
+  }
+
+  paintUpdates(): void {
+    for (const paint of this.updatePaints) paint();
   }
 
   override getSettingDefinitions(): SettingDefinitionItem<Key>[] {
@@ -72,6 +82,25 @@ export class FlowFixSettingTab extends PluginSettingTab {
             aliases: ["small", "medium", "large", "download"],
             render: (setting) => this.renderModel(setting),
           },
+        ],
+      },
+      {
+        type: "group",
+        heading: "Updates",
+        items: [
+          {
+            name: "Auto-update plugin UI",
+            desc: "Installs small UI/plugin updates automatically without re-downloading models.",
+            control: { type: "toggle", key: "autoUpdateUI" },
+          },
+          {
+            name: "Auto-update models",
+            desc: "Automatically downloads new model releases for your active tier.",
+            control: { type: "toggle", key: "autoUpdateModel" },
+          },
+          { name: "Plugin UI", render: (setting) => this.renderUpdate(setting, "ui", "Update UI") },
+          { name: "Model pack", render: (setting) => this.renderUpdate(setting, "models", "Update model") },
+          { name: "Check for updates", render: (setting) => this.renderCheck(setting) },
         ],
       },
       {
@@ -151,6 +180,8 @@ export class FlowFixSettingTab extends PluginSettingTab {
     if (this.plugin.settings.daemonUrl !== before) void this.checkConnection();
     this.refreshDomState();
     if (key === "ignoreList" || key === "syncVault") this.plugin.requestVocabSync();
+    // An update that is already known does not have to wait for the next check.
+    if ((key === "autoUpdateUI" || key === "autoUpdateModel") && value) void this.plugin.updates.check();
   }
 
   /** Picking a size only shows what it means. The button starts the download. */
@@ -188,6 +219,47 @@ export class FlowFixSettingTab extends PluginSettingTab {
       // The next render may already have taken over.
       if (this.paintModel === paint) this.paintModel = null;
     };
+  }
+
+  private renderUpdate(setting: Setting, channel: Channel, action: string): () => void {
+    const { updates } = this.plugin;
+    setting.descEl.empty();
+    const status = setting.descEl.createDiv({ cls: "flowfix-model-status", attr: { role: "status" } });
+    let paintButton = (): void => {};
+    setting.addButton((button) => {
+      button.setCta().onClick(() => void updates.install(channel));
+      paintButton = () => {
+        const { busy, canInstall } = updates.view(channel);
+        button.setButtonText(busy ? "Updating…" : action).setDisabled(!canInstall);
+      };
+    });
+    return this.keepPainted(() => {
+      const view = updates.view(channel);
+      if (status.textContent !== view.status) status.setText(view.status);
+      status.toggleClass("is-error", view.isError);
+      paintButton();
+    });
+  }
+
+  private renderCheck(setting: Setting): () => void {
+    const { updates } = this.plugin;
+    const status = setting.descEl;
+    let paintButton = (): void => {};
+    setting.addButton((button) => {
+      button.onClick(() => void updates.check(true));
+      paintButton = () => void button.setButtonText(updates.isChecking ? "Checking…" : "Check now").setDisabled(updates.isChecking);
+    });
+    return this.keepPainted(() => {
+      const { checked_at, error } = updates.updates ?? {};
+      status.setText(error ?? (checked_at ? `Last checked ${new Date(checked_at).toLocaleString()}` : "Not checked yet"));
+      paintButton();
+    });
+  }
+
+  private keepPainted(paint: () => void): () => void {
+    this.updatePaints.add(paint);
+    paint();
+    return () => void this.updatePaints.delete(paint);
   }
 
   private async switchModel(): Promise<void> {

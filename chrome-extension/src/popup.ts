@@ -1,11 +1,20 @@
 import { DEFAULT_SETTINGS, isSiteOn, normalizeSettings, siteToggle, type Settings } from "./config";
 import type { PopupMessage, Status } from "./messages";
-import { ModelSwitcher, TIERS, type ModelsResponse, type ModelTier, type SelectOutcome } from "./shared";
+import {
+  ModelSwitcher,
+  TIERS,
+  UpdateController,
+  type InstallOutcome,
+  type ModelsResponse,
+  type ModelTier,
+  type SelectOutcome,
+  type UpdatesResponse,
+} from "./shared";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
 const send = <T>(message: PopupMessage): Promise<T | null> => chrome.runtime.sendMessage(message);
 
-const TOGGLES = ["enabled", "fixNonWords", "fixRealWords", "protectProperNames", "fixObviousNameTypos", "highlightFixes"] as const;
+const TOGGLES = ["enabled", "fixNonWords", "fixRealWords", "protectProperNames", "fixObviousNameTypos", "highlightFixes", "autoUpdateUI", "autoUpdateModel"] as const;
 const SLIDERS = ["nonWordThreshold", "realWordThreshold", "properNameThreshold", "delayedWords"] as const;
 const POLL_MS = 2000;
 
@@ -21,13 +30,41 @@ const models = new ModelSwitcher(
       // The worker was stopped before it could answer. The daemon has the request, so see what it does.
       { kind: "started", progress: "" },
   },
-  renderModel,
-  () => refreshStatus(true),
+  () => {
+    renderModel();
+    renderUpdates();
+  },
+  async () => {
+    await refreshStatus(true);
+    await updates.check();
+  },
+);
+/** The worker decides what is installed without asking, and remembers what was tried. This only shows it. */
+const updates = new UpdateController(
+  {
+    version: chrome.runtime.getManifest().version,
+    auto: () => ({ ui: false, models: false }),
+    loadAttempts: () => ({}),
+    saveAttempts: () => {},
+    getUpdates: (force) => send<UpdatesResponse>({ type: "get-updates", force }),
+    install: async (channel) =>
+      (await send<InstallOutcome>({ type: "install-update", channel }).catch(() => null)) ??
+      (channel === "models" ? { kind: "started", progress: "" } : { kind: "failed", message: "The extension did not answer." }),
+  },
+  renderUpdates,
+  models,
 );
 /** Changes when the daemon comes, goes or loads another model. */
 let daemonKey = "";
 
-async function update(patch: Partial<Settings>): Promise<void> {
+/** Settles once the last change is stored. */
+let saved: Promise<void> = Promise.resolve();
+
+function update(patch: Partial<Settings>): Promise<void> {
+  return (saved = save(patch));
+}
+
+async function save(patch: Partial<Settings>): Promise<void> {
   settings = { ...settings, ...patch };
   render();
   settings = (await send<Settings>({ type: "update-settings", patch })) ?? settings;
@@ -100,14 +137,40 @@ function renderModel(): void {
   note.classList.toggle("error", view.isError);
 }
 
+function renderUpdates(): void {
+  const blocked = document.body.dataset.state === "blocked";
+  for (const [channel, id, action] of [["ui", "UI", "Update UI"], ["models", "Model", "Update model"]] as const) {
+    const view = updates.view(channel, blocked);
+    const status = $(`update${id}Status`);
+    if (status.textContent !== view.status) status.textContent = view.status;
+    status.classList.toggle("error", view.isError);
+    const button = $<HTMLButtonElement>(`update${id}`);
+    button.hidden = !view.available;
+    button.disabled = !view.canInstall;
+    button.textContent = view.busy ? "Updating…" : action;
+  }
+  const check = $<HTMLButtonElement>("checkUpdates");
+  check.disabled = updates.isChecking;
+  check.textContent = updates.isChecking ? "Checking…" : "Check";
+  check.title = updates.updates?.error ?? "";
+}
+
+async function checkUpdates(force: boolean): Promise<void> {
+  await updates.check(force);
+  // The worker may just have started a download.
+  if (settings.autoUpdateModel) await models.refresh();
+}
+
 async function refreshStatus(recheck: boolean): Promise<void> {
   const status = await send<Status>({ type: "status", recheck });
   renderStatus(status);
   renderModel();
+  renderUpdates();
   const key = JSON.stringify([status?.state, status?.health?.model, status?.health?.instance_id]);
   if (key === daemonKey) return;
   daemonKey = key;
   void models.refresh();
+  void checkUpdates(false);
 }
 
 async function start(): Promise<void> {
@@ -120,6 +183,7 @@ async function start(): Promise<void> {
   render();
   $("modelTier").append(...Object.entries(TIERS).map(([tier, { short }]) => new Option(short, tier)));
   renderModel();
+  renderUpdates();
 
   for (const key of TOGGLES) $(key).addEventListener("change", (e) => void update({ [key]: (e.target as HTMLInputElement).checked }));
   for (const key of SLIDERS) {
@@ -134,6 +198,13 @@ async function start(): Promise<void> {
   $("ignoreList").addEventListener("input", (e) => void update({ ignoreList: (e.target as HTMLTextAreaElement).value }));
   $("modelTier").addEventListener("change", (e) => models.pick((e.target as HTMLSelectElement).value as ModelTier));
   $("switchModel").addEventListener("click", () => void models.apply());
+  for (const key of ["autoUpdateUI", "autoUpdateModel"] as const) {
+    // An update that is already known does not have to wait for the next check.
+    $(key).addEventListener("change", () => settings[key] && void saved.then(() => checkUpdates(false)));
+  }
+  $("checkUpdates").addEventListener("click", () => void checkUpdates(true));
+  $("updateUI").addEventListener("click", () => void updates.install("ui"));
+  $("updateModel").addEventListener("click", () => void updates.install("models"));
   $("recheck").addEventListener("click", () => void refreshStatus(true));
 
   await refreshStatus(true);

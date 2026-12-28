@@ -1,5 +1,6 @@
 /** Choosing a model size. Shared by the Obsidian settings and the Chrome popup, so it knows nothing about either. */
 import type { ModelsResponse, ModelTier, SelectModelResponse } from "./protocol";
+import type { InstallOutcome } from "./updates";
 
 export const DEFAULT_TIER: ModelTier = "medium";
 export const TIERS: Record<ModelTier, { name: string; label: string; short: string }> = {
@@ -121,6 +122,29 @@ export class ModelSwitcher {
     return this.stopped ? null : (this.result?.text ?? null);
   }
 
+  /**
+   * Follows a new release of the active tier. `request` starts it, and `reached` tells whether the daemon runs it.
+   * Resolves with false if this was stopped first, and rejects if the update failed.
+   */
+  async update(request: () => Promise<InstallOutcome>, reached: () => Promise<boolean>): Promise<boolean> {
+    if (this.busy) throw new Error("Another model change is in progress. Try again.");
+    this.refreshes++;
+    await this.run(async () => {
+      const outcome = await request();
+      if (outcome.kind === "failed") throw new Error(outcome.message);
+      if (outcome.kind === "busy") throw new Error("Another model change is in progress. Try again.");
+      if (outcome.kind === "started") this.progress = outcome.progress;
+      this.onChange();
+      return this.follow(null, reached);
+    });
+    const { result } = this;
+    // Whoever asked for the update reports how it went.
+    this.result = null;
+    this.onChange();
+    if (result?.isError) throw new Error(result.text);
+    return !this.stopped;
+  }
+
   /** `blocked`: the daemon answers reads but refuses this client's changes. */
   view(blocked = false): ModelView {
     const { models, busy, result } = this;
@@ -162,8 +186,8 @@ export class ModelSwitcher {
     this.onSettled();
   }
 
-  /** Polls until the daemon is done. `target` is null when somebody else started the switch. */
-  private async follow(target: ModelTier | null): Promise<string> {
+  /** Polls until the daemon is done. `target` is null when somebody else started the switch, or when only `reached` can tell. */
+  private async follow(target: ModelTier | null, reached?: () => Promise<boolean>): Promise<string> {
     let missed = 0;
     let idle = 0;
     while (!this.stopped) {
@@ -183,8 +207,10 @@ export class ModelSwitcher {
         idle = 0;
         this.progress = describeProgress(models);
         this.onChange();
-      } else if (!target || models.active_tier === target) return describeSwitch(models.active_tier, models.freed_mb);
-      else if (++idle >= MAX_IDLE_POLLS) throw new Error(`The daemon is still using ${nameOf(models.active_tier)}. Try again.`);
+      } else if (reached ? await reached() : !target || models.active_tier === target) return describeSwitch(models.active_tier, models.freed_mb);
+      else if (++idle >= MAX_IDLE_POLLS) {
+        throw new Error(`The daemon is still using ${reached ? "the old version" : nameOf(models.active_tier)}. Try again.`);
+      }
     }
     return "";
   }

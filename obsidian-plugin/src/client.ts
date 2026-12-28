@@ -7,11 +7,14 @@ import type {
   CorrectResponse,
   Feedback,
   HealthResponse,
+  InstallTarget,
   ModelsResponse,
   ModelTier,
   SelectModelRequest,
+  UpdatesResponse,
   VaultVocab,
 } from "./protocol";
+import { readInstall, readUpdates, type InstallOutcome } from "./updates";
 
 export type DaemonState = "connecting" | "online" | "loading" | "offline";
 
@@ -25,6 +28,10 @@ export type Transport = (method: "GET" | "POST", url: string, body?: string) => 
 
 const CORRECTION_TIMEOUT_MS = 1500;
 const SLOW_TIMEOUT_MS = 10_000;
+/** The daemon asks GitHub first, and it tries more than one way to reach it. */
+const UPDATE_CHECK_TIMEOUT_MS = 45_000;
+/** For the UI, the daemon answers once it has downloaded the files. */
+const INSTALL_TIMEOUT_MS = 5 * 60_000;
 const MAX_IN_FLIGHT = 3;
 const ONLINE_POLL_MS = 30_000;
 const MIN_BACKOFF_MS = 2_000;
@@ -118,6 +125,27 @@ export class DaemonClient implements Daemon, ModelsApi {
       // The daemon keeps working on a slow switch after we stop waiting for its reply.
       if (error instanceof TimeoutError) return { kind: "started", progress: "" };
       return { kind: "failed", message: "The daemon did not answer." };
+    }
+  }
+
+  /** Null if the daemon is unreachable or too old. */
+  async getUpdates(version: string, force = false): Promise<UpdatesResponse | null> {
+    try {
+      const query = new URLSearchParams({ client_version: version, force: String(force) });
+      const { status, json } = await this.send("GET", `/updates?${query}`, undefined, UPDATE_CHECK_TIMEOUT_MS);
+      return readUpdates(status, json);
+    } catch {
+      return null;
+    }
+  }
+
+  /** Never changes anything but `target`. */
+  async installUpdate(target: InstallTarget): Promise<InstallOutcome> {
+    try {
+      const { status, json } = await this.send("POST", "/updates/install", { target }, INSTALL_TIMEOUT_MS);
+      return readInstall(target, status, json);
+    } catch (error) {
+      return { kind: "failed", message: error instanceof TimeoutError ? "The daemon took too long." : "The daemon did not answer." };
     }
   }
 

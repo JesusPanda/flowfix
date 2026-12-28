@@ -219,6 +219,26 @@ select:disabled {
 .note.error {
   color: var(--warn);
 }
+#updates h2 {
+  margin: 0;
+}
+#updates p {
+  overflow-wrap: anywhere;
+}
+#updates p > span {
+  color: var(--muted);
+}
+#updates p > .error {
+  color: var(--warn);
+}
+#updates .primary {
+  flex: none;
+}
+.link:disabled {
+  color: var(--muted);
+  text-decoration: none;
+  cursor: default;
+}
 .link {
   padding: 0;
   color: var(--accent);

@@ -28,6 +28,11 @@ After a new build, press the reload arrow on the FlowFix card in `chrome://exten
 **Model** in the popup switches between Small, Medium (the default) and Large. **Switch** downloads the size you picked if needed
 and deletes the other models. The download goes on if you close the popup.
 
+**Updates** in the popup shows the extension and the model separately, and updating one never touches the other. New versions of the
+extension install by themselves; new models wait for **Update model** unless you turn on **Auto-update model**. FlowFix looks for
+updates when it connects to the daemon and every 6 hours, and installs a release by itself only once. The daemon puts the new
+files in `chrome-extension/dist`, so this works only if you loaded the extension from there. After an update, reload tabs that were already open.
+
 It never reads password, email, address, number, payment or one-time-code fields, code editors, terminals, or
 anything with `spellcheck="false"`. In other fields it skips code, links, numbers, file names and full names.
 
@@ -41,7 +46,7 @@ anything with `spellcheck="false"`. In other fields it skips code, links, number
 | `src/session.ts` | One field: what was typed, what to ask, what to change, what to undo |
 | `src/fields.ts`, `model.ts` | Reading and replacing text in form fields and rich editors |
 | `src/popup.ts` | The popup. Asks the service worker for everything it needs from the daemon |
-| `src/shared.ts` | Guards, windows, learning, model switching and wire types, bundled from `../obsidian-plugin/src` |
+| `src/shared.ts` | Guards, windows, learning, model switching, updates and wire types, bundled from `../obsidian-plugin/src` |
 
 `shared.ts` imports the plugin's source instead of copying it, so both clients follow the same rules. Building the
 extension therefore needs the `obsidian-plugin` folder next to it, but not its `node_modules`.

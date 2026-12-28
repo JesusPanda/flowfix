@@ -23,6 +23,7 @@ if str(ROOT) not in sys.path:
 from engine import __version__
 from engine.corrector import EngineConfig, FlowFixEngine
 from engine.model_manager import (
+    DEFAULT_RELEASE_TAG,
     TIER_SPECS,
     delete_other_tiers,
     describe_tiers,
@@ -32,6 +33,7 @@ from engine.model_manager import (
 )
 from engine.scorers import BaseContextScorer, MLMScorer
 from engine.two_tower import TwoTowerScorer
+from engine.updater import UpdateManager
 
 PINNED_CHROME_ORIGIN = "chrome-extension://edoihophemphcpaplfnflimocdnfmjom"
 
@@ -97,6 +99,11 @@ class ModelSelectRequest(BaseModel):
     delete_others: bool = True
 
 
+class UpdateInstallRequest(BaseModel):
+    target: Literal["ui_obsidian", "ui_chrome", "model"]
+    tag: Optional[str] = None
+
+
 # ---------------------------------------------------------------------------
 # Daemon state, persistence & dynamic tier switching
 # ---------------------------------------------------------------------------
@@ -143,6 +150,8 @@ class DaemonState:
         self.model_id = model_id
         self.architecture = architecture
         self.active_tier = active_tier or _infer_tier_from_model(model_id)
+        self.model_version: str = DEFAULT_RELEASE_TAG
+        self.updater = UpdateManager(root_dir=root_dir)
         self.device = device
         self.port = port
         self.state_file = state_file
@@ -175,6 +184,24 @@ class DaemonState:
             return MLMScorer(model_id, device=self.device, trust_remote_code=self.trust_remote_code)
         raise ValueError(f"Unsupported architecture: {arch}")
 
+    def _build_and_warmup_scorer(self, model_id: str, arch: str) -> tuple[Optional[BaseContextScorer], Optional[float]]:
+        """Build & warm up scorer on the target GPU, automatically falling back to CPU only if GPU fails."""
+        scorer = self._build_scorer(model_id, arch)
+        if scorer is None:
+            return None, None
+        try:
+            scorer.warmup()
+        except Exception:
+            if self.device != "cpu":
+                scorer.unload()
+                self.device = "cpu"
+                scorer = self._build_scorer(model_id, arch)
+                if scorer is not None:
+                    scorer.warmup()
+            else:
+                raise
+        vram = round(scorer.vram_mb, 1) if self.device != "cpu" else None
+        return scorer, vram
     def _make_config(self, arch: str) -> EngineConfig:
         cfg = EngineConfig()
         if arch == "two_tower":
@@ -198,12 +225,7 @@ class DaemonState:
                     )
             self.model_status = "loading"
             self.model_progress = f"Loading {TIER_SPECS.get(self.active_tier, TIER_SPECS['medium']).label}..."
-            scorer = self._build_scorer(self.model_id, self.architecture)
-            if scorer is not None:
-                scorer.warmup()
-                self.vram_mb = round(scorer.vram_mb, 1) if self.device.startswith("cuda") else None
-            else:
-                self.vram_mb = None
+            scorer, self.vram_mb = self._build_and_warmup_scorer(self.model_id, self.architecture)
 
             eng = FlowFixEngine(scorer=scorer, config=self._make_config(self.architecture))
             self._restore_personal_state(eng)
@@ -217,7 +239,13 @@ class DaemonState:
             self.error_msg = f"{type(exc).__name__}: {exc}"
             self.model_progress = self.error_msg
 
-    def _perform_switch(self, tier: str, delete_others: bool) -> dict:
+    def _perform_switch(
+        self,
+        tier: str,
+        delete_others: bool,
+        release_tag: Optional[str] = None,
+        force_redownload: bool = False,
+    ) -> dict:
         try:
             self.model_status = "downloading"
             self.model_progress = f"Preparing {TIER_SPECS[tier].label}..."
@@ -226,6 +254,8 @@ class DaemonState:
                 tier,
                 root=self.root_dir,
                 on_progress=lambda msg: setattr(self, "model_progress", msg),
+                release_tag=release_tag,
+                force_redownload=force_redownload,
             )
 
             self.model_status = "loading"
@@ -239,12 +269,7 @@ class DaemonState:
                     old_engine.scorer.unload()
                     old_engine.scorer = None
 
-            new_scorer = self._build_scorer(new_model_id, new_arch)
-            if new_scorer is not None:
-                new_scorer.warmup()
-                new_vram = round(new_scorer.vram_mb, 1) if self.device.startswith("cuda") else None
-            else:
-                new_vram = None
+            new_scorer, new_vram = self._build_and_warmup_scorer(new_model_id, new_arch)
 
             new_eng = FlowFixEngine(scorer=new_scorer, config=self._make_config(new_arch))
             # Preserve personal learning & vault vocab seamlessly across model swap
@@ -260,6 +285,8 @@ class DaemonState:
                 self.model_id = new_model_id
                 self.architecture = new_arch
                 self.active_tier = tier
+                if release_tag and new_arch == "two_tower":
+                    self.model_version = release_tag
                 self.vram_mb = new_vram
                 self.rebuild_vault_vocab()
                 self.status = "ok"
@@ -307,7 +334,13 @@ class DaemonState:
         finally:
             self.switching = False
 
-    def select_tier(self, tier: str, delete_others: bool = True) -> tuple[int, dict]:
+    def select_tier(
+        self,
+        tier: str,
+        delete_others: bool = True,
+        release_tag: Optional[str] = None,
+        force_redownload: bool = False,
+    ) -> tuple[int, dict]:
         if tier not in TIER_SPECS:
             return 422, {"detail": f"Unknown tier: {tier}"}
         with self.switch_lock:
@@ -315,16 +348,19 @@ class DaemonState:
                 return 409, {"detail": "model switch already in progress"}
             self.switching = True
 
-        # If target checkpoint is already local on disk, switch synchronously (~0.6s -> HTTP 200).
-        # Otherwise download & switch in background thread so HTTP never times out (HTTP 202).
-        already_local = is_checkpoint_installed(tier, root=self.root_dir)
+        # If target checkpoint is already local on disk and no forced update was asked, switch sync (~0.6s -> HTTP 200).
+        already_local = (not force_redownload) and is_checkpoint_installed(tier, root=self.root_dir)
         if already_local:
-            res = self._perform_switch(tier, delete_others=delete_others)
+            res = self._perform_switch(tier, delete_others=delete_others, release_tag=release_tag, force_redownload=False)
             return (200 if res.get("ok") else 500), res
 
         self.model_status = "downloading"
         self.model_progress = f"Downloading {TIER_SPECS[tier].label} (~{TIER_SPECS[tier].disk_mb} MB)..."
-        threading.Thread(target=self._perform_switch, args=(tier, delete_others), daemon=True).start()
+        threading.Thread(
+            target=self._perform_switch,
+            args=(tier, delete_others, release_tag, force_redownload),
+            daemon=True,
+        ).start()
         return 202, {
             "ok": True,
             "active_tier": self.active_tier,
@@ -338,6 +374,8 @@ class DaemonState:
             return
         try:
             data = json.loads(self.state_file.read_text(encoding="utf-8"))
+            if isinstance(data.get("model_version"), str) and data["model_version"]:
+                self.model_version = data["model_version"]
             for w in data.get("allowlist", []):
                 eng.add_allowlist_word(w)
             for pair in data.get("rejected_pairs", []):
@@ -356,6 +394,7 @@ class DaemonState:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 "active_tier": self.active_tier,
+                "model_version": self.model_version,
                 "allowlist": sorted(self.engine.personal_allowlist),
                 "rejected_pairs": sorted([list(p) for p in self.engine.rejected_pairs]),
                 "personal_confusions": {
@@ -408,7 +447,7 @@ def _is_allowed_origin(origin: Optional[str]) -> bool:
 def create_app(
     model_id: str = "",
     architecture: str = "",
-    device: str = "cuda:0",
+    device: str = "auto",
     port: int = 8765,
     state_file: Optional[Path] = None,
     active_tier: str = "medium",
@@ -416,6 +455,7 @@ def create_app(
     load_async: bool = False,
     root_dir: Path = ROOT,
 ) -> FastAPI:
+    device = resolve_device(device)
     st_file = state_file or (Path.home() / ".flowfix" / "personal_state.json")
     if not model_id or not architecture:
         tier_model, tier_arch = resolve_tier_runtime(active_tier, root=root_dir)
@@ -591,8 +631,47 @@ def create_app(
 
     @app.post("/models/select")
     def select_model(req: ModelSelectRequest):
-        code, body = state.select_tier(req.tier, delete_others=req.delete_others)
+        code, body = state.select_tier(
+            req.tier,
+            delete_others=req.delete_others,
+            release_tag=state.model_version,
+        )
         return JSONResponse(body, status_code=code)
+
+    @app.get("/updates")
+    def check_updates(client_version: str = __version__, force: bool = False):
+        return state.updater.check_updates(
+            current_ui_version=client_version,
+            current_model_version=state.model_version,
+            active_tier=state.active_tier,
+            force=force,
+        )
+
+    @app.post("/updates/install")
+    def install_update(req: UpdateInstallRequest):
+        try:
+            if req.target == "ui_obsidian":
+                return JSONResponse(state.updater.fetch_obsidian_ui_bundle(tag=req.tag), status_code=200)
+            if req.target == "ui_chrome":
+                return JSONResponse(state.updater.install_chrome_ui_bundle(tag=req.tag), status_code=200)
+            if req.target == "model":
+                info = state.updater.check_updates(
+                    current_ui_version=__version__,
+                    current_model_version=state.model_version,
+                    active_tier=state.active_tier,
+                    force=True,
+                )
+                target_tag = req.tag or info["models"]["latest_tag"] or DEFAULT_RELEASE_TAG
+                code, body = state.select_tier(
+                    state.active_tier,
+                    delete_others=True,
+                    release_tag=target_tag,
+                    force_redownload=True,
+                )
+                return JSONResponse(body, status_code=code)
+            return JSONResponse({"detail": f"Unsupported target: {req.target}"}, status_code=422)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "detail": f"{type(exc).__name__}: {exc}"}, status_code=500)
 
     @app.post("/correct")
     def correct(req: CorrectRequest):
@@ -662,6 +741,7 @@ def resolve_device(requested: str) -> str:
     if torch.cuda.is_available():
         return "cuda:0"
     if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+        os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
         return "mps"
     return "cpu"
 

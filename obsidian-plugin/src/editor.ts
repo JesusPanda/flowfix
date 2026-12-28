@@ -222,7 +222,8 @@ class FlowFixView {
       if (!this.needsRetry) return;
       this.needsRetry = false;
       this.generation++;
-      void this.checkTrailing(this.view.state.selection.main.head, this.host.settings.delayedWords + 1, 0, "delayed");
+      const catchup = Math.min(8, this.host.settings.delayedWords + 5);
+      void this.checkTrailing(this.view.state.selection.main.head, catchup, 0, "delayed");
     }, IDLE_RETRY_MS);
   }
 

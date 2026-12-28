@@ -23,11 +23,22 @@ export {
   type ErrorType,
   type Feedback,
   type HealthResponse,
+  type InstallTarget,
   type ModelsResponse,
   type ModelTier,
   type SelectModelRequest,
+  type UpdatesResponse,
   type VaultVocab,
 } from "../../obsidian-plugin/src/protocol";
 export { BackspaceLearner, isLearnable, TypingRun, type LearnedPair } from "../../obsidian-plugin/src/typing";
+export {
+  CHECK_INTERVAL_MS,
+  readAttempts,
+  readInstall,
+  readUpdates,
+  UpdateController,
+  type Channel,
+  type InstallOutcome,
+} from "../../obsidian-plugin/src/updates";
 export { extractSingle, extractTrailing, type GuardOptions, type Target } from "../../obsidian-plugin/src/window";
 export { guardWord, isWordChar, wordsIn } from "../../obsidian-plugin/src/words";

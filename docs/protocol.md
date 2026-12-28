@@ -317,6 +317,55 @@ Allows clients (Obsidian settings and Chrome popup) to inspect and switch betwee
 
 If a switch is already in progress, returns `409` `{ "detail": "model switch already in progress" }`.
 
+## 6c. `GET /updates` and `POST /updates/install`
+
+Checks and installs updates from GitHub Releases across **two independent channels** so UI/plugin updates
+never force re-downloading models, and model updates never touch UI files:
+
+- **UI channel (`v*` tags, e.g. `v0.1.0`, `v0.1.1`):** Obsidian plugin (`main.js`, `manifest.json`, `styles.css`) and Chrome extension (`flowfix-chrome-extension.zip`).
+- **Model channel (`models-v*` tags, e.g. `models-v1`, `models-v2`):** Small / Medium / Large fine-tuned Two-Tower model packs.
+
+### `GET /updates?client_version=0.1.0&force=false`
+
+```json
+{
+  "checked_at": "2026-12-28T17:25:00Z",
+  "ui": {
+    "channel": "ui",
+    "current_version": "0.1.0",
+    "latest_version": "0.1.1",
+    "latest_tag": "v0.1.1",
+    "update_available": true,
+    "published_at": "2026-12-28T17:20:00Z",
+    "release_notes": "Compact status bar dot."
+  },
+  "models": {
+    "channel": "models",
+    "active_tier": "medium",
+    "current_version": "models-v1",
+    "latest_version": "models-v1",
+    "latest_tag": "models-v1",
+    "update_available": false,
+    "published_at": "2026-12-28T17:10:00Z",
+    "release_notes": "Self-contained BF16 Small/Medium/Large model packs."
+  }
+}
+```
+
+- Uses cached GitHub Releases metadata for 6 hours unless `force=true`.
+- If GitHub is unreachable, returns `200` with `update_available: false` and an optional `error` string (never breaks typing).
+
+### `POST /updates/install`
+
+```json
+{ "target": "ui_obsidian" }
+```
+
+`target` is one of:
+- `"ui_obsidian"` — downloads `main.js`, `manifest.json`, `styles.css` from the latest `v*` release and returns them in `files` (`{ "main.js": "...", "manifest.json": "...", "styles.css": "..." }`) plus `version` and `tag`, so the Obsidian plugin writes them safely into its own plugin folder via `app.vault.adapter.write` (works on macOS and Windows with zero arbitrary daemon disk writes) and never touches models.
+- `"ui_chrome"` — downloads `flowfix-chrome-extension.zip` from the latest `v*` release and extracts it into the repo's `chrome-extension/dist/` folder (returns `{ ok: true, target: "ui_chrome", version, tag, reload_required: true }`), so Chrome can call `chrome.runtime.reload()` without touching models.
+- `"model"` — downloads ONLY the currently active model tier (`small` / `medium` / `large`) from the latest `models-v*` release, hot-swaps onto the GPU, deletes any other unused checkpoints, and updates the persisted `model_version` (may return `202` and report progress via `GET /models`, identical to `POST /models/select`).
+
 ## 7. `WS /ws` (optional, reserved)
 
 Not needed for v1 and **not used by the plugin**, which is HTTP only. It is specified so a future OS-wide client can

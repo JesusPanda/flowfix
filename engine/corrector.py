@@ -270,8 +270,8 @@ class FlowFixEngine:
             conf = _sigmoid((margin - (self.config.real_word_margin - 2.1)) * 1.15)
             conf = min(conf, _sigmoid(top2_gap + 1.0))
         else:
-            # Non-word replacement confidence: strong margin over original + top-2 lead
-            conf = _sigmoid((margin - 0.1) * 0.75) * _sigmoid(top2_gap * 1.1 + 0.8)
+            # Non-word replacement confidence: margin over unknown original + lead over #2 candidate
+            conf = _sigmoid((margin + 0.65) * 0.85) * _sigmoid(top2_gap * 1.1 + 0.8)
         if best_cand.is_original:
             return WordDecision(
                 action="keep",

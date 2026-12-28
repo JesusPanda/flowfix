@@ -14,7 +14,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_RELEASE_REPO = os.environ.get("FLOWFIX_RELEASE_REPO", "JesusPanda/flowfix")
-DEFAULT_RELEASE_TAG = os.environ.get("FLOWFIX_RELEASE_TAG", "v0.1.0")
+DEFAULT_RELEASE_TAG = os.environ.get("FLOWFIX_RELEASE_TAG", "models-v1")
 
 
 @dataclass(frozen=True)
@@ -129,23 +129,24 @@ def download_tier_if_needed(
     tier: str,
     root: Path = ROOT,
     on_progress: Optional[Callable[[str], None]] = None,
+    release_tag: Optional[str] = None,
+    force_redownload: bool = False,
 ) -> Tuple[str, str]:
     """Ensure the requested tier is available locally (downloading release pack or HF backbone).
 
     Download order:
-      1. Already present locally in `checkpoints/flowfix-two-tower-*` -> instant!
-      2. Download `flowfix-model-<tier>.zip` from GitHub Release (`gh release download` for
-         private repos, or HTTPS with optional `GITHUB_TOKEN` / `FLOWFIX_MODEL_BASE_URL`).
-      3. Fallback: allow HuggingFace `from_pretrained` to fetch the ungated base MLM backbone
-         (`jhu-clsp/ettin-encoder-17m`, `32m`, or `FacebookAI/roberta-base`) cleanly.
+      1. Already present locally in `checkpoints/flowfix-two-tower-*` (unless `force_redownload=True`) -> instant!
+      2. Download `flowfix-model-<tier>.zip` from GitHub Release (`models-v*` channel via `gh` or HTTPS).
+      3. Fallback: allow HuggingFace `from_pretrained` to fetch the ungated base MLM backbone cleanly.
     """
     spec = TIER_SPECS[tier]
     dst_dir = checkpoint_path(tier, root)
-    if (dst_dir / "two_tower_weights.pt").exists():
+    if not force_redownload and (dst_dir / "two_tower_weights.pt").exists():
         return str(dst_dir), "two_tower"
 
+    tag = release_tag or DEFAULT_RELEASE_TAG
     if on_progress:
-        on_progress(f"Downloading {spec.label} (~{spec.disk_mb} MB)...")
+        on_progress(f"Downloading {spec.label} ({tag}, ~{spec.disk_mb} MB)...")
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="flowfix_dl_"))
     zip_file = tmp_dir / spec.asset_name
@@ -158,7 +159,7 @@ def download_tier_if_needed(
         if base_url:
             url = f"{base_url}/{spec.asset_name}"
         else:
-            url = f"https://github.com/{DEFAULT_RELEASE_REPO}/releases/download/{DEFAULT_RELEASE_TAG}/{spec.asset_name}"
+            url = f"https://github.com/{DEFAULT_RELEASE_REPO}/releases/download/{tag}/{spec.asset_name}"
 
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "FlowFix-Daemon/0.1"})
@@ -175,10 +176,10 @@ def download_tier_if_needed(
         # Attempt 2: Authenticated `gh release download` (works seamlessly on private GitHub repos!)
         if not downloaded and shutil.which("gh"):
             if on_progress:
-                on_progress(f"Downloading {spec.asset_name} via GitHub CLI...")
+                on_progress(f"Downloading {spec.asset_name} ({tag}) via GitHub CLI...")
             proc = subprocess.run(
                 [
-                    "gh", "release", "download", DEFAULT_RELEASE_TAG,
+                    "gh", "release", "download", tag,
                     "--repo", DEFAULT_RELEASE_REPO,
                     "--pattern", spec.asset_name,
                     "--dir", str(tmp_dir),
@@ -194,6 +195,8 @@ def download_tier_if_needed(
         if downloaded:
             if on_progress:
                 on_progress(f"Extracting {spec.label}...")
+            if force_redownload and dst_dir.exists():
+                shutil.rmtree(dst_dir, ignore_errors=True)
             if _extract_checkpoint_zip(zip_file, dst_dir):
                 return str(dst_dir), "two_tower"
     finally:

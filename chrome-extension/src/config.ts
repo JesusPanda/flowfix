@@ -17,6 +17,10 @@ export interface Settings {
   ignoreList: string;
   /** Words the user rejected a non-word fix for. */
   rejectedWords: string[];
+  /** Install new releases of the extension without asking. */
+  autoUpdateUI: boolean;
+  /** Install new releases of the active model without asking. */
+  autoUpdateModel: boolean;
   /** "all": every site except `pausedSites`. "chosen": only `allowedSites`. */
   siteMode: "all" | "chosen";
   pausedSites: string[];
@@ -36,6 +40,8 @@ export const DEFAULT_SETTINGS: Settings = {
   highlightFixes: PLUGIN_DEFAULTS.highlightFixes,
   ignoreList: "",
   rejectedWords: [],
+  autoUpdateUI: PLUGIN_DEFAULTS.autoUpdateUI,
+  autoUpdateModel: PLUGIN_DEFAULTS.autoUpdateModel,
   siteMode: "all",
   pausedSites: [],
   allowedSites: [],

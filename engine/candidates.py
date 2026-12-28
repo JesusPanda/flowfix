@@ -149,7 +149,7 @@ REAL_WORD_CONFUSION_GROUPS: List[Tuple[str, ...]] = [
     ("well", "will", "wall"),
     ("what", "that", "want"),
     ("then", "them", "the", "they", "this"),
-    ("and", "an", "add", "end"),
+    ("and", "an", "add", "end", "sand"),
     ("for", "four", "far", "from"),
     ("has", "had", "was", "as"),
     ("his", "is", "this"),
@@ -180,18 +180,23 @@ REAL_WORD_CONFUSION_GROUPS: List[Tuple[str, ...]] = [
     ("maybe", "may be"),
     ("everyday", "every day"),
     ("anymore", "any more"),
-    ("alot", "a lot"),
-    ("infront", "in front"),
-    ("atleast", "at least"),
-    ("infact", "in fact"),
-    ("aswell", "as well"),
-    ("nevermind", "never mind"),
-    ("thankyou", "thank you"),
-    ("eachother", "each other"),
-    ("incase", "in case"),
-    ("ofcourse", "of course"),
-    ("noone", "no one"),
 ]
+
+# Non-word merged phrases (always non-words; should NOT be treated as valid dictionary words!)
+MERGED_WORD_SPLITS: Dict[str, str] = {
+    "alot": "a lot",
+    "everytime": "every time",
+    "infront": "in front",
+    "atleast": "at least",
+    "infact": "in fact",
+    "aswell": "as well",
+    "nevermind": "never mind",
+    "thankyou": "thank you",
+    "eachother": "each other",
+    "incase": "in case",
+    "ofcourse": "of course",
+    "noone": "no one",
+}
 
 # Common contractions missing apostrophes (always easy wins)
 APOSTROPHE_FIXES: Dict[str, str] = {
@@ -199,12 +204,14 @@ APOSTROPHE_FIXES: Dict[str, str] = {
     "cant": "can't", "couldnt": "couldn't", "wouldnt": "wouldn't", "shouldnt": "shouldn't",
     "wont": "won't", "isnt": "isn't", "arent": "aren't", "wasnt": "wasn't", "werent": "weren't",
     "hasnt": "hasn't", "havent": "haven't", "hadnt": "hadn't",
-    "im": "I'm", "ive": "I've", "id": "I'd", "ill": "I'll",
+    "im": "I'm", "ive": "I've", "iv": "I've", "id": "I'd", "ill": "I'll",
     "youre": "you're", "youve": "you've", "youd": "you'd", "youll": "you'll",
     "theyre": "they're", "theyve": "they've", "theyd": "they'd", "theyll": "they'll",
     "weve": "we've", "hes": "he's", "shes": "she's", "thats": "that's",
     "theres": "there's", "heres": "here's", "whats": "what's", "whos": "who's",
     "wheres": "where's", "whens": "when's", "hows": "how's", "lets": "let's",
+    "couldve": "could've", "wouldve": "would've", "shouldve": "should've",
+    "mightve": "might've", "mustve": "must've", "yall": "y'all",
 }
 
 
@@ -300,9 +307,9 @@ class CandidateGenerator:
 
         self.total_freq: float = float(sum(self.word_freq.values())) or 1.0
         self.known_words: Set[str] = set(self.word_freq.keys())
-        # High-frequency vocabulary subset (top 35k words) for rapid 3-edit fallback & phonetics
+        # High-frequency vocabulary subset (top 55k words) for rapid 3-edit fallback & phonetics
         sorted_words = sorted(self.word_freq.items(), key=lambda kv: kv[1], reverse=True)
-        self.top_vocab: List[str] = [w for w, _ in sorted_words[:35_000]]
+        self.top_vocab: List[str] = [w for w, _ in sorted_words[:55_000]]
 
         # Phonetic index (Metaphone -> top words)
         self.phonetic_index: Dict[str, List[str]] = defaultdict(list)
@@ -426,16 +433,16 @@ class CandidateGenerator:
         t_low = typed.lower()
         c_low = cand.lower()
         if t_low == c_low:
-            # Staying as typed: high prior if known word, strong penalty if non-word
-            return (0.0 if is_known else -7.5), 0.0
+            # Staying as typed: high prior if known word, strong penalty if non-word (so 3-edit typos like 'comprosoming' still fix!)
+            return (0.0 if is_known else -13.5), 0.0
 
-        # Handle merged-word split like "alot" -> "a lot"
+        # Handle merged-word split like "alot" -> "a lot", "everytime" -> "every time"
         if " " in c_low and c_low.replace(" ", "") == t_low:
-            return -1.4, 0.5
+            return -0.75, 0.45
 
-        # Handle missing apostrophe like "dont" -> "don't"
-        if c_low.replace("'", "") == t_low:
-            return -1.1, 0.35
+        # Handle missing apostrophe like "dont" -> "don't", "iv" -> "I've"
+        if c_low.replace("'", "") == t_low or (t_low in APOSTROPHE_FIXES and APOSTROPHE_FIXES[t_low].lower() == c_low):
+            return -0.65, 0.35
 
         w_dist = weighted_damerau_levenshtein(t_low, c_low)
         # Exact phonetic matches (e.g. 'kash'->'cache', 'enuff'->'enough', 'eksport'->'export')
@@ -475,9 +482,11 @@ class CandidateGenerator:
             for corr in self.personal_confusions[low]:
                 cand_sources.setdefault(corr.lower(), "personal")
 
-        # 1. Missing apostrophe contraction
+        # 1. Missing apostrophe contraction or merged-word split
         if low in APOSTROPHE_FIXES:
             cand_sources.setdefault(APOSTROPHE_FIXES[low].lower(), "apostrophe")
+        if low in MERGED_WORD_SPLITS:
+            cand_sources.setdefault(MERGED_WORD_SPLITS[low].lower(), "split")
 
         # 2. Curated real-word / split-merge confusions
         if low in self.confusion_map:
@@ -491,9 +500,9 @@ class CandidateGenerator:
                 if len(cand_sources) < 80:
                     cand_sources.setdefault(s.term, "symspell_d2")
         elif include_real_word_neighbors:
-            # Known word: only close distance-1 neighbors (to catch world/word, form/from, etc.)
+            # Known word: only close distance-1 neighbors >= 2 chars (avoids turning 'it'/'in' into 'i'/'a')
             for s in self.symspell.lookup(low, Verbosity.ALL, max_edit_distance=1):
-                if s.term != low and s.count >= 500_000:
+                if s.term != low and len(s.term) >= 2 and s.count >= 500_000:
                     cand_sources.setdefault(s.term, "symspell_d1")
 
         # 4. Phonetic candidates (crucial for 'kash' -> 'cache', 'invisioning' -> 'envisioning')
@@ -514,9 +523,9 @@ class CandidateGenerator:
             if not has_close_d1:
                 lo_len, hi_len = max(3, len(low) - 2), len(low) + 2
                 first_ch = low[0]
-                # Fast pre-filter: share first char or length window in top 12k vocab
+                # Fast pre-filter: share first char or length window across top 55k vocab (catches inflected words like 'compromising')
                 pool = [
-                    w for w in self.top_vocab[:12_000]
+                    w for w in self.top_vocab
                     if lo_len <= len(w) <= hi_len and (w[0] == first_ch or low[1] == w[0] or w[0] in low[:2])
                 ]
                 fuzzy_hits = process.extract(

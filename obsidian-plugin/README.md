@@ -22,6 +22,10 @@ Copy `main.js`, `manifest.json` and `styles.css` to `<vault>/.obsidian/plugins/f
 **Settings → FlowFix → Model size** switches between Small, Medium (the default) and Large. **Switch model** downloads the size
 you picked if needed and deletes the other models.
 
+**Settings → FlowFix → Updates** shows the plugin and the model separately, and updating one never touches the other. New versions of
+the plugin install by themselves; new models wait for **Update model** unless you turn on **Auto-update models**. FlowFix looks for
+updates when it connects to the daemon and every 6 hours, and installs a release by itself only once.
+
 It never changes code, math, frontmatter, links, tags, HTML, numbers, full names, pasted text, or text you typed earlier.
 
 ## Develop
@@ -40,6 +44,8 @@ It never changes code, math, frontmatter, links, tags, HTML, numbers, full names
 | `src/typing.ts` | Tracks what was just typed; learns from Backspace |
 | `src/fixes.ts` | Applied fixes, highlights and document versions |
 | `src/models.ts` | Choosing a model size and following the switch. Also used by the Chrome extension |
+| `src/updates.ts` | Finding and installing updates, one channel each for UI and models. Also used by the Chrome extension |
+| `src/self-update.ts` | Replacing the plugin's own files and reloading it |
 | `src/client.ts` | HTTP client with timeouts, backoff and an offline queue |
 
 The daemon API is in [`../docs/protocol.md`](../docs/protocol.md).
