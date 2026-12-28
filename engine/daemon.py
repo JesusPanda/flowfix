@@ -654,6 +654,17 @@ def create_app(
     return app
 
 
+def resolve_device(requested: str) -> str:
+    if requested and requested != "auto":
+        return requested
+    import torch
+    if torch.cuda.is_available():
+        return "cuda:0"
+    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
 def main() -> None:
     import uvicorn
 
@@ -662,12 +673,13 @@ def main() -> None:
     parser.add_argument("--tier", default=os.environ.get("FLOWFIX_TIER", ""), choices=["", "small", "medium", "large"])
     parser.add_argument("--model", default=os.environ.get("FLOWFIX_MODEL", ""))
     parser.add_argument("--arch", default=os.environ.get("FLOWFIX_ARCH", ""), choices=["", "two_tower", "mlm", "none"])
-    parser.add_argument("--device", default=os.environ.get("FLOWFIX_DEVICE", "cuda:0"))
+    parser.add_argument("--device", default=os.environ.get("FLOWFIX_DEVICE", "auto"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("FLOWFIX_PORT", "8765")))
     parser.add_argument("--state-file", default=str(default_state_file))
     parser.add_argument("--sync-load", action="store_true", help="Wait for model load before binding port")
     args = parser.parse_args()
 
+    device = resolve_device(args.device)
     state_path = Path(args.state_file)
     chosen_tier = args.tier or load_saved_tier(state_path, default="medium")
     tier_model, tier_arch = resolve_tier_runtime(chosen_tier)
@@ -677,7 +689,7 @@ def main() -> None:
     app = create_app(
         model_id=model_id,
         architecture=arch,
-        device=args.device,
+        device=device,
         port=args.port,
         state_file=state_path,
         active_tier=chosen_tier,

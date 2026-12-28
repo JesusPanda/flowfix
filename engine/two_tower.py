@@ -10,7 +10,7 @@ from typing import Dict, List, Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import AutoModelForMaskedLM, AutoTokenizer
+from transformers import AutoConfig, AutoModelForMaskedLM, AutoTokenizer
 
 from engine.candidates import Candidate
 from engine.scorers import BaseContextScorer, free_gpu_memory, get_vram_mb
@@ -82,16 +82,24 @@ class TwoTowerRankerModel(nn.Module):
         proj_dim: int = 256,
         trust_remote_code: bool = True,
         dtype: torch.dtype = torch.float32,
+        backbone_config=None,
     ) -> None:
         super().__init__()
         self.backbone_id = backbone_id
         self.proj_dim = proj_dim
-        self.backbone = AutoModelForMaskedLM.from_pretrained(
-            backbone_id,
-            dtype=dtype,
-            trust_remote_code=trust_remote_code,
-            use_kernels=False,
-        )
+        if backbone_config is not None:
+            # Self-contained offline instantiation: zero HuggingFace Hub access needed
+            # because 100% of weights are loaded from two_tower_weights.pt immediately after!
+            self.backbone = AutoModelForMaskedLM.from_config(backbone_config)
+            if dtype != torch.float32:
+                self.backbone = self.backbone.to(dtype=dtype)
+        else:
+            self.backbone = AutoModelForMaskedLM.from_pretrained(
+                backbone_id,
+                dtype=dtype,
+                trust_remote_code=trust_remote_code,
+                use_kernels=False,
+            )
         hidden_size = self.backbone.config.hidden_size
         self.ctx_proj = nn.Sequential(
             nn.Linear(hidden_size, proj_dim),
@@ -186,13 +194,17 @@ class TwoTowerScorer(BaseContextScorer):
         ckpt = Path(checkpoint_dir)
         meta = json.loads((ckpt / "ranker_config.json").read_text(encoding="utf-8"))
         self.backbone_id = meta["backbone_id"]
-        self.tokenizer = AutoTokenizer.from_pretrained(str(ckpt), trust_remote_code=True)
+        self.tokenizer = AutoTokenizer.from_pretrained(str(ckpt), local_files_only=True)
         load_dtype = torch.bfloat16 if device.startswith("cuda") else torch.float32
+        backbone_cfg = None
+        if (ckpt / "config.json").exists():
+            backbone_cfg = AutoConfig.from_pretrained(str(ckpt), local_files_only=True)
         self.model = TwoTowerRankerModel(
             backbone_id=self.backbone_id,
             proj_dim=meta.get("proj_dim", 256),
             trust_remote_code=True,
             dtype=load_dtype,
+            backbone_config=backbone_cfg,
         )
         state = torch.load(ckpt / "two_tower_weights.pt", map_location="cpu", weights_only=True)
         self.model.load_state_dict(state)

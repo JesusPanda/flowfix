@@ -504,6 +504,7 @@ def train(args: argparse.Namespace) -> None:
         if avg_vloss < best_val_loss:
             best_val_loss = avg_vloss
             torch.save(model.state_dict(), out_dir / "two_tower_weights.pt")
+            model.backbone.config.save_pretrained(str(out_dir))
             tokenizer.save_pretrained(str(out_dir))
             (out_dir / "ranker_config.json").write_text(
                 json.dumps(
