@@ -1,5 +1,16 @@
 import type { CorrectionReply, DaemonState } from "./messages";
-import type { Feedback, HealthResponse, VaultVocab } from "./shared";
+import {
+  readModels,
+  readSelection,
+  type Feedback,
+  type HealthResponse,
+  type ModelsApi,
+  type ModelsResponse,
+  type ModelTier,
+  type SelectModelRequest,
+  type SelectOutcome,
+  type VaultVocab,
+} from "./shared";
 
 /** The manifest grants access to exactly this address. Everything the user types goes there, so it is fixed. */
 export const DAEMON_URL = "http://127.0.0.1:8765";
@@ -22,7 +33,7 @@ export interface SessionStore {
  * Talks to the daemon from the service worker. Chrome stops the worker when it is idle, so nothing here relies on
  * a running timer: health is re-checked and retries happen when the next request comes in.
  */
-export class DaemonClient {
+export class DaemonClient implements ModelsApi {
   state: DaemonState = "connecting";
   health: HealthResponse | null = null;
   /** Smoothed round trip of correction requests, in milliseconds. */
@@ -93,6 +104,28 @@ export class DaemonClient {
       }
       return queue;
     });
+  }
+
+  async getModels(): Promise<ModelsResponse | null> {
+    try {
+      const { status, json } = await this.send("GET", "/models", undefined, SLOW_TIMEOUT_MS);
+      return readModels(status, json);
+    } catch {
+      return null;
+    }
+  }
+
+  /** `started` means the switch goes on in the background. Poll `getModels` until it is over. */
+  async selectModel(tier: ModelTier, deleteOthers = true): Promise<SelectOutcome> {
+    const request: SelectModelRequest = { tier, delete_others: deleteOthers };
+    try {
+      const { status, json } = await this.send("POST", "/models/select", request, SLOW_TIMEOUT_MS);
+      return readSelection(status, json);
+    } catch (error) {
+      // The daemon keeps working on a slow switch after we stop waiting for its reply.
+      if (isTimeout(error)) return { kind: "started", progress: "" };
+      return { kind: "failed", message: "The daemon did not answer." };
+    }
   }
 
   private async runCheck(): Promise<void> {

@@ -144,6 +144,41 @@ describe("an unavailable daemon", () => {
   });
 });
 
+describe("models", () => {
+  const MODELS = { active_tier: "medium", status: "ok", progress: "", tiers: [] };
+  const select = { type: "select-model", tier: "large", deleteOthers: true };
+
+  it("reads and selects through the worker", async () => {
+    const { send, answers, json, paths } = rig();
+    answers["/models"] = () => json(MODELS);
+    expect(await send({ type: "models" }, POPUP)).toEqual(MODELS);
+    const done = { ok: true, active_tier: "large", status: "ok", deleted_tiers: ["medium"], freed_mb: 64.8 };
+    answers["/models/select"] = () => json(done);
+    expect(await send(select, POPUP)).toEqual({ kind: "done", reply: done });
+    expect(paths("/models/select")[0]).toMatchObject({ method: "POST", body: { tier: "large", delete_others: true }, init: { credentials: "omit" } });
+  });
+
+  it("tells a started, a busy and an unreachable daemon apart", async () => {
+    const { send, answers, json } = rig();
+    answers["/models/select"] = () => json({ ok: true, active_tier: "medium", status: "downloading", progress: "10%" }, 202);
+    expect(await send(select, POPUP)).toEqual({ kind: "started", progress: "10%" });
+    answers["/models/select"] = () => json({ detail: "model switch already in progress" }, 409);
+    expect(await send(select, POPUP)).toEqual({ kind: "busy" });
+    answers["/models/select"] = () => Promise.reject(new DOMException("slow", "TimeoutError"));
+    expect(await send(select, POPUP)).toEqual({ kind: "started", progress: "" });
+    answers["/models"] = answers["/models/select"] = () => Promise.reject(new TypeError("Failed to fetch"));
+    expect(await send(select, POPUP)).toMatchObject({ kind: "failed" });
+    expect(await send({ type: "models" }, POPUP)).toBeNull();
+  });
+
+  it("does not let a page read or switch models", async () => {
+    const { send, calls } = rig();
+    expect(await send({ type: "models" }, PAGE)).toBeNull();
+    expect(await send(select, PAGE)).toBeNull();
+    expect(calls).toEqual([]);
+  });
+});
+
 describe("vocabulary", () => {
   it("sends ignored words once per daemon start", async () => {
     const { send, answers, json, paths } = rig();

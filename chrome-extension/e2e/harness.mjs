@@ -61,7 +61,16 @@ async function startPages() {
 async function startDaemon() {
   // Set DAEMON_PORT to test against a real daemon that is already running there.
   if (process.env.DAEMON_PORT) return { requests: [], server: http.createServer() };
-  const daemon = { requests: [], allowed: EXTENSION_ORIGIN, delay: 5 };
+  const daemon = { requests: [], allowed: EXTENSION_ORIGIN, delay: 5, models: { active: "medium", status: "ok", progress: "", freed_mb: 0 } };
+  const tier = (id, params_m, disk_mb) => {
+    const active = id === daemon.models.active;
+    return { id, label: id, params_m, disk_mb, vram_mb: disk_mb, installed: active, active, description: `About ${id}` };
+  };
+  const switchTo = async (id) => {
+    const step = (ms, change) => new Promise((resolve) => setTimeout(() => resolve(Object.assign(daemon.models, change)), ms));
+    await step(1500, { status: "loading", progress: "Loading…" });
+    await step(900, { status: "ok", progress: "", active: id, freed_mb: 64.8 });
+  };
   const decide = (word, after, mode) => {
     const nonWord = { teh: "the", Teh: "The", becuase: "because" }[word];
     if (nonWord) return { action: "replace", replacement: nonWord, confidence: 0.99, error_type: "non_word", reason: "non_word:test" };
@@ -84,6 +93,15 @@ async function startDaemon() {
     await new Promise((resolve) => setTimeout(resolve, daemon.delay));
     if (request.url === "/health") {
       return reply(200, { status: "ok", model: "C:\\flowfix\\checkpoints\\two-tower", device: "cuda:0", vram_mb: 812, ready: true, version: "0.1.0", protocol: 1, instance_id: "e2e" });
+    }
+    if (request.url === "/models") {
+      const { active, ...rest } = daemon.models;
+      return reply(200, { active_tier: active, ...rest, tiers: [tier("small", 17.3, 35), tier("medium", 32.5, 65), tier("large", 125.2, 250)] });
+    }
+    if (request.url === "/models/select") {
+      Object.assign(daemon.models, { status: "downloading", progress: `Downloading ${body.tier}…` });
+      void switchTo(body.tier);
+      return reply(202, { ok: true, active_tier: daemon.models.active, status: "downloading", progress: daemon.models.progress });
     }
     if (request.url === "/correct") {
       return reply(200, { doc_version: body.doc_version, latency_ms: 1, ...decide(body.target_word, body.text_after, "space") });

@@ -34,6 +34,7 @@ export default class FlowFixPlugin extends Plugin {
   client!: DaemonClient;
   private readonly memory = new Memory();
   private statusBar!: HTMLElement;
+  private settingTab: FlowFixSettingTab | null = null;
   private fixCount = 0;
   private lastVocab = "";
   requestVocabSync: () => void = () => {};
@@ -49,7 +50,10 @@ export default class FlowFixPlugin extends Plugin {
     this.client = new DaemonClient(
       transport,
       () => this.settings.daemonUrl,
-      () => this.renderStatus(),
+      () => {
+        this.renderStatus();
+        this.settingTab?.onDaemonChange();
+      },
       () => {
         // The daemon may have restarted with nothing loaded.
         this.lastVocab = "";
@@ -91,7 +95,8 @@ export default class FlowFixPlugin extends Plugin {
       },
     });
     this.addCommand({ id: "toggle", name: "Turn corrections on or off", callback: () => void this.toggle() });
-    this.addSettingTab(new FlowFixSettingTab(this));
+    this.settingTab = new FlowFixSettingTab(this);
+    this.addSettingTab(this.settingTab);
 
     // Wait for the vault index, or every existing note would count as a change.
     this.app.workspace.onLayoutReady(() => {
@@ -104,6 +109,7 @@ export default class FlowFixPlugin extends Plugin {
   }
 
   override onunload(): void {
+    this.settingTab?.models.stop();
     this.client.stop();
   }
 

@@ -69,6 +69,8 @@ export function startBackground(api: typeof chrome, fetcher: typeof fetch): Daem
       }
       return settings;
     }
+    if (message.type === "models") return client.getModels();
+    if (message.type === "select-model") return client.selectModel(message.tier, message.deleteOthers);
     if (message.type === "status") {
       if (message.recheck || client.state === "connecting") await client.check();
       const status: Status = {

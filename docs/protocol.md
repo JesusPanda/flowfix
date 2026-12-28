@@ -242,6 +242,81 @@ Response: `{ "ok": true, "accepted": 6, "latency_ms": 1.9 }`.
 
 Sent on startup, on reconnect, on a new `instance_id`, and 10 s after the last vault change if the content differs.
 
+## 6b. `GET /models` and `POST /models/select`
+
+Allows clients (Obsidian settings and Chrome popup) to inspect and switch between FlowFix's three model tiers
+(`small`, `medium`, `large`). Default on fresh install is `medium` (32.5M Ettin Two-Tower).
+
+### `GET /models`
+
+```json
+{
+  "active_tier": "medium",
+  "status": "ok",
+  "progress": "",
+  "deleted_tiers": ["large"],
+  "freed_mb": 245.2,
+  "tiers": [
+    {
+      "id": "small",
+      "label": "Small (17M — Low RAM)",
+      "params_m": 17.3,
+      "disk_mb": 35,
+      "vram_mb": 36,
+      "installed": false,
+      "active": false,
+      "description": "Fastest and lightest (~7.6 ms); ideal for low-RAM or older PCs."
+    },
+    {
+      "id": "medium",
+      "label": "Medium (32M — Recommended)",
+      "params_m": 32.5,
+      "disk_mb": 65,
+      "vram_mb": 66,
+      "installed": true,
+      "active": true,
+      "description": "Default balance: 0.00 broken words/1k, ~9 ms, tiny footprint."
+    },
+    {
+      "id": "large",
+      "label": "Large (125M — Max Accuracy)",
+      "params_m": 125.2,
+      "disk_mb": 250,
+      "vram_mb": 255,
+      "installed": false,
+      "active": false,
+      "description": "Best real-word accuracy (79.4%), 0.00 broken words/1k, ~9 ms."
+    }
+  ]
+}
+```
+
+- `status`: `"ok" | "downloading" | "loading" | "cleaning" | "error"`.
+- `progress`: short human-readable status message while switching (or error detail on `"error"`).
+
+### `POST /models/select`
+
+```json
+{ "tier": "large", "delete_others": true }
+```
+
+- Starts downloading (if not installed) and hot-swapping to `tier`, then deletes the other tiers' checkpoints and unused HuggingFace caches when `delete_others` is `true` (default `true`).
+- Returns `200` immediately when the switch finishes (or `202` if async/in-progress; wait-free polling via `GET /models` or `GET /health` is supported). Response body:
+
+```json
+{
+  "ok": true,
+  "active_tier": "large",
+  "status": "ok",
+  "deleted_tiers": ["medium"],
+  "freed_mb": 64.8,
+  "model": "checkpoints/flowfix-two-tower-roberta",
+  "vram_mb": 255.0
+}
+```
+
+If a switch is already in progress, returns `409` `{ "detail": "model switch already in progress" }`.
+
 ## 7. `WS /ws` (optional, reserved)
 
 Not needed for v1 and **not used by the plugin**, which is HTTP only. It is specified so a future OS-wide client can

@@ -25,6 +25,9 @@ After a new build, press the reload arrow on the FlowFix card in `chrome://exten
 - **Backspace within 8 seconds of a fix:** takes the fix back and remembers it. **Ctrl+Z** works too, with the limits below.
 - **Retyping a word by hand:** a likely typo repair is reported to the daemon so it can learn from it.
 
+**Model** in the popup switches between Small, Medium (the default) and Large. **Switch** downloads the size you picked if needed
+and deletes the other models. The download goes on if you close the popup.
+
 It never reads password, email, address, number, payment or one-time-code fields, code editors, terminals, or
 anything with `spellcheck="false"`. In other fields it skips code, links, numbers, file names and full names.
 
@@ -37,7 +40,8 @@ anything with `spellcheck="false"`. In other fields it skips code, links, number
 | `src/eligibility.ts` | Which fields may be read at all |
 | `src/session.ts` | One field: what was typed, what to ask, what to change, what to undo |
 | `src/fields.ts`, `model.ts` | Reading and replacing text in form fields and rich editors |
-| `src/shared.ts` | Guards, windows, learning and wire types, bundled from `../obsidian-plugin/src` |
+| `src/popup.ts` | The popup. Asks the service worker for everything it needs from the daemon |
+| `src/shared.ts` | Guards, windows, learning, model switching and wire types, bundled from `../obsidian-plugin/src` |
 
 `shared.ts` imports the plugin's source instead of copying it, so both clients follow the same rules. Building the
 extension therefore needs the `obsidian-plugin` folder next to it, but not its `node_modules`.

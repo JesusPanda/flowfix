@@ -1,0 +1,137 @@
+name: Build & Release FlowFix
+
+on:
+  push:
+    branches: [master, main]
+    tags: ["v*"]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Create/update a GitHub Release with built Obsidian & Chrome artifacts"
+        required: false
+        default: "false"
+        type: boolean
+      release_tag:
+        description: "Release tag (e.g. v0.1.0) when create_release is true"
+        required: false
+        default: "v0.1.0"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-obsidian-plugin:
+    name: Build & Test Obsidian Plugin
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: obsidian-plugin/package-lock.json
+
+      - name: Install, build, and test Obsidian plugin
+        working-directory: obsidian-plugin
+        run: |
+          npm ci
+          npm run build
+          npm test
+
+      - name: Package Obsidian plugin bundle
+        run: |
+          mkdir -p dist-obsidian/flowfix
+          cp obsidian-plugin/main.js obsidian-plugin/manifest.json obsidian-plugin/styles.css dist-obsidian/flowfix/
+          (cd dist-obsidian && zip -r ../flowfix-obsidian-plugin.zip flowfix)
+
+      - name: Upload Obsidian plugin artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: flowfix-obsidian-plugin
+          path: |
+            flowfix-obsidian-plugin.zip
+            obsidian-plugin/main.js
+            obsidian-plugin/manifest.json
+            obsidian-plugin/styles.css
+
+  build-chrome-extension:
+    name: Build & Test Chrome Extension
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: chrome-extension/package-lock.json
+
+      - name: Install, build, and test Chrome extension
+        working-directory: chrome-extension
+        run: |
+          npm ci
+          npm run build
+          npm test
+
+      - name: Package Chrome extension zip
+        run: |
+          (cd chrome-extension/dist && zip -r ../../flowfix-chrome-extension.zip .)
+
+      - name: Upload Chrome extension artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flowfix-chrome-extension
+          path: flowfix-chrome-extension.zip
+
+  check-python-engine:
+    name: Validate Python Engine & Guards
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Syntax & guard checks
+        run: |
+          python -m py_compile engine/*.py tests/*.py
+
+  release:
+    name: Publish GitHub Release Assets
+    needs: [build-obsidian-plugin, build-chrome-extension, check-python-engine]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.event.inputs.create_release == 'true')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+
+      - name: Collect release files
+        run: |
+          mkdir -p release-files
+          cp release-artifacts/flowfix-obsidian-plugin/flowfix-obsidian-plugin.zip release-files/
+          cp release-artifacts/flowfix-obsidian-plugin/main.js release-files/
+          cp release-artifacts/flowfix-obsidian-plugin/manifest.json release-files/
+          cp release-artifacts/flowfix-obsidian-plugin/styles.css release-files/
+          cp release-artifacts/flowfix-chrome-extension/flowfix-chrome-extension.zip release-files/
+          ls -lh release-files/
+
+      - name: Publish to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || github.event.inputs.release_tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-files/* --clobber
+          else
+            gh release create "$TAG" release-files/* \
+              --title "FlowFix $TAG" \
+              --notes "Automated build of FlowFix Obsidian plugin (BRAT-compatible main.js/manifest.json/styles.css + zip) and Chrome MV3 extension."
+          fi

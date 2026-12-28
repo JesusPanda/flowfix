@@ -1,5 +1,6 @@
 import { DEFAULT_SETTINGS, isSiteOn, normalizeSettings, siteToggle, type Settings } from "./config";
 import type { PopupMessage, Status } from "./messages";
+import { ModelSwitcher, TIERS, type ModelsResponse, type ModelTier, type SelectOutcome } from "./shared";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
 const send = <T>(message: PopupMessage): Promise<T | null> => chrome.runtime.sendMessage(message);
@@ -11,6 +12,20 @@ const POLL_MS = 2000;
 let settings: Settings = DEFAULT_SETTINGS;
 /** null on pages extensions cannot run on, such as the settings of Chrome itself. */
 let site: string | null = null;
+
+const models = new ModelSwitcher(
+  {
+    getModels: () => send<ModelsResponse>({ type: "models" }).catch(() => null),
+    selectModel: async (tier, deleteOthers = true) =>
+      (await send<SelectOutcome>({ type: "select-model", tier, deleteOthers }).catch(() => null)) ??
+      // The worker was stopped before it could answer. The daemon has the request, so see what it does.
+      { kind: "started", progress: "" },
+  },
+  renderModel,
+  () => refreshStatus(true),
+);
+/** Changes when the daemon comes, goes or loads another model. */
+let daemonKey = "";
 
 async function update(patch: Partial<Settings>): Promise<void> {
   settings = { ...settings, ...patch };
@@ -71,8 +86,28 @@ function renderStatus(status: Status | null): void {
   $("fixCount").textContent = count === 1 ? "1 fix this session" : `${count} fixes this session`;
 }
 
+function renderModel(): void {
+  const view = models.view(document.body.dataset.state === "blocked");
+  const select = $<HTMLSelectElement>("modelTier");
+  select.value = view.tier;
+  select.title = view.description;
+  select.disabled = !view.canPick;
+  $<HTMLButtonElement>("switchModel").disabled = !view.canSwitch;
+  $("model").ariaBusy = String(view.busy);
+  const note = $("modelNote");
+  // It is a live region: writing the same text again would make screen readers repeat it.
+  if (note.textContent !== view.status) note.textContent = view.status;
+  note.classList.toggle("error", view.isError);
+}
+
 async function refreshStatus(recheck: boolean): Promise<void> {
-  renderStatus(await send<Status>({ type: "status", recheck }));
+  const status = await send<Status>({ type: "status", recheck });
+  renderStatus(status);
+  renderModel();
+  const key = JSON.stringify([status?.state, status?.health?.model, status?.health?.instance_id]);
+  if (key === daemonKey) return;
+  daemonKey = key;
+  void models.refresh();
 }
 
 async function start(): Promise<void> {
@@ -83,6 +118,8 @@ async function start(): Promise<void> {
   settings = normalizeSettings(stored.settings);
   if (tab?.url && /^(?:https?|file):/.test(tab.url)) site = new URL(tab.url).hostname || null;
   render();
+  $("modelTier").append(...Object.entries(TIERS).map(([tier, { short }]) => new Option(short, tier)));
+  renderModel();
 
   for (const key of TOGGLES) $(key).addEventListener("change", (e) => void update({ [key]: (e.target as HTMLInputElement).checked }));
   for (const key of SLIDERS) {
@@ -95,6 +132,8 @@ async function start(): Promise<void> {
   $("siteMode").addEventListener("change", (e) => void update({ siteMode: (e.target as HTMLSelectElement).value as Settings["siteMode"] }));
   // Closing the popup does not fire `change`, so save while typing.
   $("ignoreList").addEventListener("input", (e) => void update({ ignoreList: (e.target as HTMLTextAreaElement).value }));
+  $("modelTier").addEventListener("change", (e) => models.pick((e.target as HTMLSelectElement).value as ModelTier));
+  $("switchModel").addEventListener("click", () => void models.apply());
   $("recheck").addEventListener("click", () => void refreshStatus(true));
 
   await refreshStatus(true);

@@ -216,6 +216,25 @@ await test("popup shows the daemon and changes settings", async (page) => {
   await resetSettings();
 });
 
+await test("the popup switches models and follows the download when reopened", async (page) => {
+  await page.setViewport({ width: 320, height: 700, deviceScaleFactor: 2 });
+  const note = (text) => page.waitForFunction((t) => document.getElementById("modelNote").textContent.includes(t), { timeout: 5000 }, text);
+  await page.goto(`${EXTENSION_ORIGIN}/popup.html`);
+  await note("Installed & active");
+  await page.select("#modelTier", "large");
+  await note("Downloads about 250 MB");
+  await page.screenshot({ path: join(out, "popup-model.png"), fullPage: true });
+  await page.click("#switchModel");
+  await note("Downloading large…");
+  await page.reload();
+  await note("Downloading large…");
+  await page.screenshot({ path: join(out, "popup-model-busy.png"), fullPage: true });
+  await note("Now using Large. Freed 65 MB");
+  assert.equal(await page.$eval("#modelTier", (e) => e.value), "large");
+  const posts = daemon.requests.filter((r) => r.path === "/models/select");
+  assert.deepEqual(posts.map((r) => [r.body, r.headers.origin]), [[{ tier: "large", delete_others: true }, EXTENSION_ORIGIN]]);
+});
+
 await test("pausing a site from the popup stops corrections in its open tabs", async (page) => {
   await open(page, "textarea");
   const popup = await browser.newPage();

@@ -1,6 +1,7 @@
-import { Notice, PluginSettingTab, type SettingDefinition, type SettingDefinitionItem } from "obsidian";
+import { Notice, PluginSettingTab, type Setting, type SettingDefinition, type SettingDefinitionItem } from "obsidian";
 import { DEFAULT_SETTINGS, isLoopbackUrl, type FlowFixSettings } from "./config";
 import type FlowFixPlugin from "./main";
+import { isTier, ModelSwitcher, TIERS } from "./models";
 
 type Key = Extract<keyof FlowFixSettings, string>;
 
@@ -12,8 +13,29 @@ const probability = (key: Key, name: string, desc: string, visible: () => boolea
 });
 
 export class FlowFixSettingTab extends PluginSettingTab {
+  /** Lives as long as the plugin, so a download goes on and reports back after the settings are closed. */
+  readonly models: ModelSwitcher;
+  private paintModel: (() => void) | null = null;
+  private daemonKey = "";
+
   constructor(private readonly plugin: FlowFixPlugin) {
     super(plugin.app, plugin);
+    this.models = new ModelSwitcher(
+      plugin.client,
+      () => this.paintModel?.(),
+      () => plugin.client.reconnect(),
+    );
+  }
+
+  /** Called on every change of the client, which includes every correction. */
+  onDaemonChange(): void {
+    const { state, health } = this.plugin.client;
+    // `connecting` is brief and says nothing yet.
+    if (!this.paintModel || state === "connecting") return;
+    const key = JSON.stringify([state, health?.model, health?.instance_id]);
+    if (key === this.daemonKey) return;
+    this.daemonKey = key;
+    void this.models.refresh();
   }
 
   override getSettingDefinitions(): SettingDefinitionItem<Key>[] {
@@ -43,6 +65,12 @@ export class FlowFixSettingTab extends PluginSettingTab {
             name: "Check connection",
             desc: this.plugin.describeDaemon(),
             action: () => void this.checkConnection(),
+          },
+          {
+            name: "Model size",
+            desc: "Larger models are more accurate and use more memory.",
+            aliases: ["small", "medium", "large", "download"],
+            render: (setting) => this.renderModel(setting),
           },
         ],
       },
@@ -123,6 +151,48 @@ export class FlowFixSettingTab extends PluginSettingTab {
     if (this.plugin.settings.daemonUrl !== before) void this.checkConnection();
     this.refreshDomState();
     if (key === "ignoreList" || key === "syncVault") this.plugin.requestVocabSync();
+  }
+
+  /** Picking a size only shows what it means. The button starts the download. */
+  private renderModel(setting: Setting): () => void {
+    const desc = setting.descEl;
+    desc.empty();
+    const about = desc.createDiv();
+    const status = desc.createDiv({ cls: "flowfix-model-status", attr: { role: "status" } });
+    const paints: ((view: ReturnType<ModelSwitcher["view"]>) => void)[] = [];
+
+    setting.addDropdown((dropdown) => {
+      for (const [tier, { label }] of Object.entries(TIERS)) dropdown.addOption(tier, label);
+      dropdown.onChange((value) => {
+        if (isTier(value)) this.models.pick(value);
+      });
+      paints.push((view) => dropdown.setValue(view.tier).setDisabled(!view.canPick));
+    });
+    setting.addButton((button) => {
+      button.setCta().onClick(() => void this.switchModel());
+      paints.push((view) => button.setButtonText(view.busy ? "Switching…" : "Switch model").setDisabled(!view.canSwitch));
+    });
+
+    const paint = (): void => {
+      const view = this.models.view();
+      about.setText(view.description || "Larger models are more accurate and use more memory.");
+      // It is a live region: writing the same text again would make screen readers repeat it.
+      if (status.textContent !== view.status) status.setText(view.status);
+      status.toggleClass("is-error", view.isError);
+      for (const update of paints) update(view);
+    };
+    this.paintModel = paint;
+    paint();
+    void this.models.refresh();
+    return () => {
+      // The next render may already have taken over.
+      if (this.paintModel === paint) this.paintModel = null;
+    };
+  }
+
+  private async switchModel(): Promise<void> {
+    const message = await this.models.apply();
+    if (message) new Notice(`FlowFix: ${message}`);
   }
 
   private async checkConnection(): Promise<void> {

@@ -163,6 +163,16 @@ def run_all_tests(arch: str = "mlm", model: str = "jhu-clsp/ettin-encoder-17m", 
     )
     assert fb3.status_code == 200 and fb3.json()["kind"] == "self_correction"
     print("[PASS] /feedback rejection split & self-correction learning")
+
+    # 7. /models endpoint & validation
+    gm = client.get("/models")
+    assert gm.status_code == 200
+    mdata = gm.json()
+    assert mdata["active_tier"] in ("small", "medium", "large")
+    assert len(mdata["tiers"]) == 3
+    assert [t["id"] for t in mdata["tiers"]] == ["small", "medium", "large"]
+    assert client.post("/models/select", json={"tier": "giant"}).status_code == 422
+    print("[PASS] /models catalog & /models/select validation")
     print("\nALL DAEMON PROTOCOL TESTS PASSED!")
 
 

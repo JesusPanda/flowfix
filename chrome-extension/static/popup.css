@@ -196,6 +196,29 @@ button {
   font: inherit;
   cursor: pointer;
 }
+.primary {
+  padding: 4px 10px;
+  border-radius: 5px;
+  background: var(--accent);
+  color: var(--bg);
+}
+.primary:disabled,
+select:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+#modelTier {
+  flex: 1;
+}
+.note {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.note.error {
+  color: var(--warn);
+}
 .link {
   padding: 0;
   color: var(--accent);

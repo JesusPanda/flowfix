@@ -22,11 +22,21 @@ if str(ROOT) not in sys.path:
 
 from engine import __version__
 from engine.corrector import EngineConfig, FlowFixEngine
+from engine.model_manager import (
+    TIER_SPECS,
+    delete_other_tiers,
+    describe_tiers,
+    download_tier_if_needed,
+    is_checkpoint_installed,
+    resolve_tier_runtime,
+)
 from engine.scorers import BaseContextScorer, MLMScorer
 from engine.two_tower import TwoTowerScorer
 
+PINNED_CHROME_ORIGIN = "chrome-extension://edoihophemphcpaplfnflimocdnfmjom"
+
 # ---------------------------------------------------------------------------
-# Protocol v1 Pydantic models (matches docs/protocol.md section 9 verbatim)
+# Protocol v1 Pydantic models (matches docs/protocol.md sections 6b & 9)
 # ---------------------------------------------------------------------------
 
 
@@ -82,9 +92,38 @@ class VaultVocab(BaseModel):
     custom: list[str] = []
 
 
+class ModelSelectRequest(BaseModel):
+    tier: Literal["small", "medium", "large"]
+    delete_others: bool = True
+
+
 # ---------------------------------------------------------------------------
-# Daemon state & persistence
+# Daemon state, persistence & dynamic tier switching
 # ---------------------------------------------------------------------------
+
+
+def _infer_tier_from_model(model_id: str) -> str:
+    low = model_id.lower()
+    if "17m" in low:
+        return "small"
+    if "32m" in low:
+        return "medium"
+    if "roberta" in low:
+        return "large"
+    return "medium"
+
+
+def load_saved_tier(state_file: Path, default: str = "medium") -> str:
+    if not state_file.exists():
+        return default
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        t = data.get("active_tier")
+        if t in TIER_SPECS:
+            return t
+    except Exception:
+        pass
+    return default
 
 
 class DaemonState:
@@ -95,62 +134,204 @@ class DaemonState:
         device: str,
         port: int,
         state_file: Path,
+        active_tier: Optional[str] = None,
         trust_remote_code: bool = True,
         load_async: bool = False,
+        root_dir: Path = ROOT,
     ) -> None:
+        self.root_dir = root_dir
         self.model_id = model_id
         self.architecture = architecture
+        self.active_tier = active_tier or _infer_tier_from_model(model_id)
         self.device = device
         self.port = port
         self.state_file = state_file
         self.trust_remote_code = trust_remote_code
         self.instance_id = secrets.token_hex(4)
         self.status: Literal["loading", "ok", "error"] = "loading"
+        self.model_status: Literal["ok", "downloading", "loading", "cleaning", "error"] = "loading"
+        self.model_progress: str = "Loading initial model..."
+        self.last_deleted_tiers: List[str] = []
+        self.last_freed_mb: float = 0.0
         self.error_msg: Optional[str] = None
         self.vram_mb: Optional[float] = None
         self.engine: Optional[FlowFixEngine] = None
         self.lock = threading.Lock()
+        self.switch_lock = threading.Lock()
+        self.switching = False
         self.vault_snapshots: Dict[str, VaultVocab] = {}
 
         if load_async:
-            threading.Thread(target=self._load_engine, daemon=True).start()
+            threading.Thread(target=self._load_initial, daemon=True).start()
         else:
-            self._load_engine()
+            self._load_initial()
 
-    def _build_scorer(self) -> Optional[BaseContextScorer]:
-        if self.architecture == "none":
+    def _build_scorer(self, model_id: str, arch: str) -> Optional[BaseContextScorer]:
+        if arch == "none":
             return None
-        if self.architecture == "two_tower":
-            return TwoTowerScorer(self.model_id, device=self.device)
-        if self.architecture == "mlm":
-            return MLMScorer(self.model_id, device=self.device, trust_remote_code=self.trust_remote_code)
-        raise ValueError(f"Unsupported architecture: {self.architecture}")
+        if arch == "two_tower":
+            return TwoTowerScorer(model_id, device=self.device)
+        if arch == "mlm":
+            return MLMScorer(model_id, device=self.device, trust_remote_code=self.trust_remote_code)
+        raise ValueError(f"Unsupported architecture: {arch}")
 
-    def _load_engine(self) -> None:
+    def _make_config(self, arch: str) -> EngineConfig:
+        cfg = EngineConfig()
+        if arch == "two_tower":
+            cfg.non_word_margin = -0.5
+            cfg.real_word_margin = 1.6
+        elif arch == "mlm":
+            cfg.real_word_margin = 4.2
+        return cfg
+
+    def _load_initial(self) -> None:
         try:
-            scorer = self._build_scorer()
+            # If the selected tier checkpoint isn't downloaded yet and model_id wasn't explicitly custom,
+            # attempt automatic download (falling back to HF backbone seamlessly).
+            if self.active_tier in TIER_SPECS and self.architecture != "none":
+                if not Path(self.model_id).exists() and self.model_id == TIER_SPECS[self.active_tier].hf_backbone:
+                    self.model_status = "downloading"
+                    self.model_id, self.architecture = download_tier_if_needed(
+                        self.active_tier,
+                        root=self.root_dir,
+                        on_progress=lambda msg: setattr(self, "model_progress", msg),
+                    )
+            self.model_status = "loading"
+            self.model_progress = f"Loading {TIER_SPECS.get(self.active_tier, TIER_SPECS['medium']).label}..."
+            scorer = self._build_scorer(self.model_id, self.architecture)
             if scorer is not None:
                 scorer.warmup()
                 self.vram_mb = round(scorer.vram_mb, 1) if self.device.startswith("cuda") else None
             else:
                 self.vram_mb = None
 
-            cfg = EngineConfig()
-            if self.architecture == "two_tower":
-                cfg.non_word_margin = -0.5
-                cfg.real_word_margin = 1.6
-            elif self.architecture == "causal":
-                cfg.real_word_margin = 4.6
-            elif self.architecture == "mlm":
-                cfg.real_word_margin = 4.2
-
-            eng = FlowFixEngine(scorer=scorer, config=cfg)
+            eng = FlowFixEngine(scorer=scorer, config=self._make_config(self.architecture))
             self._restore_personal_state(eng)
             self.engine = eng
             self.status = "ok"
+            self.model_status = "ok"
+            self.model_progress = ""
         except Exception as exc:
             self.status = "error"
+            self.model_status = "error"
             self.error_msg = f"{type(exc).__name__}: {exc}"
+            self.model_progress = self.error_msg
+
+    def _perform_switch(self, tier: str, delete_others: bool) -> dict:
+        try:
+            self.model_status = "downloading"
+            self.model_progress = f"Preparing {TIER_SPECS[tier].label}..."
+
+            new_model_id, new_arch = download_tier_if_needed(
+                tier,
+                root=self.root_dir,
+                on_progress=lambda msg: setattr(self, "model_progress", msg),
+            )
+
+            self.model_status = "loading"
+            self.model_progress = f"Loading {TIER_SPECS[tier].label} onto {self.device}..."
+
+            # Unload previous scorer under engine lock before loading new one to keep peak VRAM tiny
+            old_engine = self.engine
+            with self.lock:
+                self.status = "loading"
+                if old_engine is not None and old_engine.scorer is not None:
+                    old_engine.scorer.unload()
+                    old_engine.scorer = None
+
+            new_scorer = self._build_scorer(new_model_id, new_arch)
+            if new_scorer is not None:
+                new_scorer.warmup()
+                new_vram = round(new_scorer.vram_mb, 1) if self.device.startswith("cuda") else None
+            else:
+                new_vram = None
+
+            new_eng = FlowFixEngine(scorer=new_scorer, config=self._make_config(new_arch))
+            # Preserve personal learning & vault vocab seamlessly across model swap
+            if old_engine is not None:
+                new_eng.personal_allowlist = set(old_engine.personal_allowlist)
+                new_eng.rejected_pairs = set(old_engine.rejected_pairs)
+                new_eng.candidates.personal_confusions = old_engine.candidates.personal_confusions
+            else:
+                self._restore_personal_state(new_eng)
+
+            with self.lock:
+                self.engine = new_eng
+                self.model_id = new_model_id
+                self.architecture = new_arch
+                self.active_tier = tier
+                self.vram_mb = new_vram
+                self.rebuild_vault_vocab()
+                self.status = "ok"
+
+            deleted_tiers: List[str] = []
+            freed_mb = 0.0
+            # Only delete other fine-tuned checkpoints when the target fine-tuned checkpoint loaded
+            # (never wipe good fine-tuned checkpoints on an HF base-model fallback, and leave shared
+            # ~/.cache/huggingface untouched so other local ML projects aren't affected).
+            if delete_others and new_arch == "two_tower":
+                self.model_status = "cleaning"
+                self.model_progress = "Deleting unused FlowFix checkpoints..."
+                deleted_tiers, freed_mb = delete_other_tiers(tier, root=self.root_dir, clean_hf_cache=False)
+
+            self.last_deleted_tiers = deleted_tiers
+            self.last_freed_mb = freed_mb
+            self.persist_personal_state()
+            self.model_status = "ok"
+            self.model_progress = (
+                f"Switched to {TIER_SPECS[tier].label} (freed {freed_mb:.1f} MB)."
+                if freed_mb > 0
+                else f"Active: {TIER_SPECS[tier].label}."
+            )
+            return {
+                "ok": True,
+                "active_tier": self.active_tier,
+                "status": "ok",
+                "deleted_tiers": deleted_tiers,
+                "freed_mb": freed_mb,
+                "model": self.model_id,
+                "vram_mb": self.vram_mb,
+            }
+        except Exception as exc:
+            self.model_status = "error"
+            self.error_msg = f"{type(exc).__name__}: {exc}"
+            self.model_progress = self.error_msg
+            if self.engine is None or self.engine.scorer is None:
+                self.status = "error"
+            return {
+                "ok": False,
+                "active_tier": self.active_tier,
+                "status": "error",
+                "detail": self.error_msg,
+            }
+        finally:
+            self.switching = False
+
+    def select_tier(self, tier: str, delete_others: bool = True) -> tuple[int, dict]:
+        if tier not in TIER_SPECS:
+            return 422, {"detail": f"Unknown tier: {tier}"}
+        with self.switch_lock:
+            if self.switching:
+                return 409, {"detail": "model switch already in progress"}
+            self.switching = True
+
+        # If target checkpoint is already local on disk, switch synchronously (~0.6s -> HTTP 200).
+        # Otherwise download & switch in background thread so HTTP never times out (HTTP 202).
+        already_local = is_checkpoint_installed(tier, root=self.root_dir)
+        if already_local:
+            res = self._perform_switch(tier, delete_others=delete_others)
+            return (200 if res.get("ok") else 500), res
+
+        self.model_status = "downloading"
+        self.model_progress = f"Downloading {TIER_SPECS[tier].label} (~{TIER_SPECS[tier].disk_mb} MB)..."
+        threading.Thread(target=self._perform_switch, args=(tier, delete_others), daemon=True).start()
+        return 202, {
+            "ok": True,
+            "active_tier": self.active_tier,
+            "target_tier": tier,
+            "status": self.model_status,
+            "progress": self.model_progress,
+        }
 
     def _restore_personal_state(self, eng: FlowFixEngine) -> None:
         if not self.state_file.exists():
@@ -174,6 +355,7 @@ class DaemonState:
         try:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
             payload = {
+                "active_tier": self.active_tier,
                 "allowlist": sorted(self.engine.personal_allowlist),
                 "rejected_pairs": sorted([list(p) for p in self.engine.rejected_pairs]),
                 "personal_confusions": {
@@ -213,25 +395,6 @@ def _decision_to_dict(dec) -> dict:
     return out
 
 
-MODEL_TIERS = {
-    "small": ("checkpoints/flowfix-two-tower-ettin17m", "jhu-clsp/ettin-encoder-17m"),
-    "medium": ("checkpoints/flowfix-two-tower-ettin32m", "jhu-clsp/ettin-encoder-32m"),
-    "large": ("checkpoints/flowfix-two-tower-roberta", "FacebookAI/roberta-base"),
-}
-
-
-def resolve_tier(tier: str) -> tuple[str, str]:
-    """Return (model_path_or_repo, architecture) for 'small' | 'medium' | 'large'."""
-    rel_ckpt, fallback_repo = MODEL_TIERS[tier]
-    ckpt = ROOT / rel_ckpt
-    if (ckpt / "two_tower_weights.pt").exists():
-        return str(ckpt), "two_tower"
-    return fallback_repo, "mlm"
-
-
-PINNED_CHROME_ORIGIN = "chrome-extension://edoihophemphcpaplfnflimocdnfmjom"
-
-
 def _is_allowed_origin(origin: Optional[str]) -> bool:
     if origin is None:
         return True
@@ -243,23 +406,32 @@ def _is_allowed_origin(origin: Optional[str]) -> bool:
 
 
 def create_app(
-    model_id: str = "jhu-clsp/ettin-encoder-68m",
-    architecture: str = "mlm",
+    model_id: str = "",
+    architecture: str = "",
     device: str = "cuda:0",
     port: int = 8765,
     state_file: Optional[Path] = None,
+    active_tier: str = "medium",
     trust_remote_code: bool = True,
     load_async: bool = False,
+    root_dir: Path = ROOT,
 ) -> FastAPI:
     st_file = state_file or (Path.home() / ".flowfix" / "personal_state.json")
+    if not model_id or not architecture:
+        tier_model, tier_arch = resolve_tier_runtime(active_tier, root=root_dir)
+        model_id = model_id or tier_model
+        architecture = architecture or tier_arch
+
     state = DaemonState(
         model_id=model_id,
         architecture=architecture,
         device=device,
         port=port,
         state_file=st_file,
+        active_tier=active_tier,
         trust_remote_code=trust_remote_code,
         load_async=load_async,
+        root_dir=root_dir,
     )
 
     app = FastAPI(title="FlowFix Daemon", version=__version__)
@@ -280,12 +452,23 @@ def create_app(
         return {
             "status": state.status,
             "model": state.model_id,
+            "tier": state.active_tier,
             "device": state.device,
             "vram_mb": state.vram_mb,
             "ready": state.status == "ok" and state.engine is not None,
             "version": __version__,
             "protocol": 1,
             "instance_id": state.instance_id,
+        }
+
+    def _models_payload() -> dict:
+        return {
+            "active_tier": state.active_tier,
+            "status": state.model_status,
+            "progress": state.model_progress,
+            "deleted_tiers": state.last_deleted_tiers,
+            "freed_mb": state.last_freed_mb,
+            "tiers": describe_tiers(state.active_tier, root=state.root_dir),
         }
 
     def _handle_correct(req: CorrectRequest) -> tuple[int, dict]:
@@ -309,14 +492,11 @@ def create_app(
         if state.engine is None or state.status != "ok":
             return 503, {"detail": "model loading"}
         t0 = time.perf_counter()
-        # Easy-first order per protocol v1 section 4:
-        # Pass 1: fix non-words first, updating working window so Pass 2 judges real words on clean context!
         working_words = [w.word for w in req.words]
         results_by_idx: Dict[int, dict] = {}
 
         with state.lock:
             eng = state.engine
-            # Pass 1: non-words
             for i, bw in enumerate(req.words):
                 if eng.candidates.is_known_word(bw.word):
                     continue
@@ -339,7 +519,6 @@ def create_app(
                 d["id"] = bw.id
                 results_by_idx[i] = d
 
-            # Pass 2: real words (evaluated against already-cleaned non-word neighbors!)
             for i, bw in enumerate(req.words):
                 if i in results_by_idx:
                     continue
@@ -405,6 +584,15 @@ def create_app(
     def health():
         return _health_payload()
 
+    @app.get("/models")
+    def get_models():
+        return _models_payload()
+
+    @app.post("/models/select")
+    def select_model(req: ModelSelectRequest):
+        code, body = state.select_tier(req.tier, delete_others=req.delete_others)
+        return JSONResponse(body, status_code=code)
+
     @app.post("/correct")
     def correct(req: CorrectRequest):
         code, body = _handle_correct(req)
@@ -443,6 +631,8 @@ def create_app(
                     continue
                 if mtype == "health":
                     await websocket.send_json({"id": req_id, "type": "health", "status": 200, "payload": _health_payload()})
+                elif mtype == "models":
+                    await websocket.send_json({"id": req_id, "type": "models", "status": 200, "payload": _models_payload()})
                 elif mtype == "correct":
                     code, body = _handle_correct(CorrectRequest(**payload))
                     await websocket.send_json({"id": req_id, "type": "correct", "status": code, "payload": body})
@@ -467,17 +657,20 @@ def create_app(
 def main() -> None:
     import uvicorn
 
+    default_state_file = Path.home() / ".flowfix" / "personal_state.json"
     parser = argparse.ArgumentParser(description="FlowFix local GPU inference daemon")
-    parser.add_argument("--tier", default=os.environ.get("FLOWFIX_TIER", "large"), choices=["small", "medium", "large"])
+    parser.add_argument("--tier", default=os.environ.get("FLOWFIX_TIER", ""), choices=["", "small", "medium", "large"])
     parser.add_argument("--model", default=os.environ.get("FLOWFIX_MODEL", ""))
     parser.add_argument("--arch", default=os.environ.get("FLOWFIX_ARCH", ""), choices=["", "two_tower", "mlm", "none"])
     parser.add_argument("--device", default=os.environ.get("FLOWFIX_DEVICE", "cuda:0"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("FLOWFIX_PORT", "8765")))
-    parser.add_argument("--state-file", default=str(Path.home() / ".flowfix" / "personal_state.json"))
+    parser.add_argument("--state-file", default=str(default_state_file))
     parser.add_argument("--sync-load", action="store_true", help="Wait for model load before binding port")
     args = parser.parse_args()
 
-    tier_model, tier_arch = resolve_tier(args.tier)
+    state_path = Path(args.state_file)
+    chosen_tier = args.tier or load_saved_tier(state_path, default="medium")
+    tier_model, tier_arch = resolve_tier_runtime(chosen_tier)
     model_id = args.model or tier_model
     arch = args.arch or tier_arch
 
@@ -486,7 +679,8 @@ def main() -> None:
         architecture=arch,
         device=args.device,
         port=args.port,
-        state_file=Path(args.state_file),
+        state_file=state_path,
+        active_tier=chosen_tier,
         load_async=not args.sync_load,
     )
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")

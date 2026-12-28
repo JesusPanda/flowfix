@@ -85,6 +85,47 @@ export interface VaultVocab {
   custom: string[];
 }
 
+export type ModelTier = "small" | "medium" | "large";
+export type ModelStatus = "ok" | "downloading" | "loading" | "cleaning" | "error";
+
+export interface TierInfo {
+  id: ModelTier;
+  label: string;
+  params_m: number;
+  disk_mb: number;
+  vram_mb: number;
+  installed: boolean;
+  active: boolean;
+  description: string;
+}
+
+export interface ModelsResponse {
+  active_tier: ModelTier;
+  status: ModelStatus;
+  /** What the daemon is doing, or what went wrong. */
+  progress: string;
+  tiers: TierInfo[];
+  /** Space freed by the last switch, if the daemon reports it here. */
+  freed_mb?: number;
+}
+
+export interface SelectModelRequest {
+  tier: ModelTier;
+  delete_others: boolean;
+}
+
+/** With 202 the switch is still running, and only `active_tier`, `status` and `progress` are filled in. */
+export interface SelectModelResponse {
+  ok: boolean;
+  active_tier: ModelTier;
+  status: ModelStatus;
+  progress?: string;
+  deleted_tiers?: ModelTier[];
+  freed_mb?: number;
+  model?: string;
+  vram_mb?: number | null;
+}
+
 export function errorTypeOf(decision: Decision): ErrorType {
   if (decision.error_type === "non_word" || decision.error_type === "real_word") return decision.error_type;
   // Unknown reasons are judged by the stricter real-word threshold.

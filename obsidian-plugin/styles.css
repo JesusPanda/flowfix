@@ -32,6 +32,14 @@
   border-radius: var(--radius-s);
 }
 
+.flowfix-model-status {
+  margin-top: var(--size-2-1);
+}
+
+.flowfix-model-status.is-error {
+  color: var(--text-error);
+}
+
 .flowfix-status.is-inactive {
   color: var(--text-faint);
 }

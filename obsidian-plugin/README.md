@@ -19,6 +19,9 @@ Copy `main.js`, `manifest.json` and `styles.css` to `<vault>/.obsidian/plugins/f
 - **Ctrl/Cmd+Z**, the **Undo last fix** command, and hovering over a fixed word also undo.
 - The status bar shows the connection, model, latency and number of fixes. Click it to turn FlowFix on or off.
 
+**Settings → FlowFix → Model size** switches between Small, Medium (the default) and Large. **Switch model** downloads the size
+you picked if needed and deletes the other models.
+
 It never changes code, math, frontmatter, links, tags, HTML, numbers, full names, pasted text, or text you typed earlier.
 
 ## Develop
@@ -36,6 +39,7 @@ It never changes code, math, frontmatter, links, tags, HTML, numbers, full names
 | `src/window.ts` | What is sent to the daemon |
 | `src/typing.ts` | Tracks what was just typed; learns from Backspace |
 | `src/fixes.ts` | Applied fixes, highlights and document versions |
+| `src/models.ts` | Choosing a model size and following the switch. Also used by the Chrome extension |
 | `src/client.ts` | HTTP client with timeouts, backoff and an offline queue |
 
 The daemon API is in [`../docs/protocol.md`](../docs/protocol.md).

@@ -1,6 +1,6 @@
 param(
-    [ValidateSet("small", "medium", "large")]
-    [string]$Tier = "large",
+    [ValidateSet("", "small", "medium", "large")]
+    [string]$Tier = "",
     [string]$Model = "",
     [string]$Arch = "",
     [string]$Device = "cuda:0",
@@ -14,10 +14,11 @@ if (-not (Test-Path $Python)) {
     exit 1
 }
 
-$env:HF_HUB_OFFLINE = "1"
-$ArgsList = @((Join-Path $RepoRoot "engine\daemon.py"), "--tier", $Tier, "--device", $Device, "--port", "$Port")
+$ArgsList = @((Join-Path $RepoRoot "engine\daemon.py"), "--device", $Device, "--port", "$Port")
+if ($Tier) { $ArgsList += @("--tier", $Tier) }
 if ($Model) { $ArgsList += @("--model", $Model) }
 if ($Arch) { $ArgsList += @("--arch", $Arch) }
 
-Write-Host "Starting FlowFix daemon on http://127.0.0.1:$Port (tier=$Tier, device=$Device)..."
+$TierLabel = if ($Tier) { $Tier } else { "saved/medium (default)" }
+Write-Host "Starting FlowFix daemon on http://127.0.0.1:$Port (tier=$TierLabel, device=$Device)..."
 & $Python @ArgsList

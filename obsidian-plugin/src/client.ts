@@ -1,4 +1,5 @@
 import type { Daemon } from "./editor";
+import { readModels, readSelection, type ModelsApi, type SelectOutcome } from "./models";
 import type {
   BatchRequest,
   BatchResponse,
@@ -6,6 +7,9 @@ import type {
   CorrectResponse,
   Feedback,
   HealthResponse,
+  ModelsResponse,
+  ModelTier,
+  SelectModelRequest,
   VaultVocab,
 } from "./protocol";
 
@@ -27,7 +31,7 @@ const MIN_BACKOFF_MS = 2_000;
 const MAX_BACKOFF_MS = 30_000;
 const MAX_QUEUED_FEEDBACK = 100;
 
-export class DaemonClient implements Daemon {
+export class DaemonClient implements Daemon, ModelsApi {
   state: DaemonState = "connecting";
   health: HealthResponse | null = null;
   /** Smoothed round trip of correction requests, in milliseconds. */
@@ -92,6 +96,28 @@ export class DaemonClient implements Daemon {
       return (await this.send("POST", "/vault-vocab", vocab, SLOW_TIMEOUT_MS)).status === 200;
     } catch {
       return false;
+    }
+  }
+
+  async getModels(): Promise<ModelsResponse | null> {
+    try {
+      const { status, json } = await this.send("GET", "/models", undefined, SLOW_TIMEOUT_MS);
+      return readModels(status, json);
+    } catch {
+      return null;
+    }
+  }
+
+  /** `started` means the switch goes on in the background. Poll `getModels` until it is over. */
+  async selectModel(tier: ModelTier, deleteOthers = true): Promise<SelectOutcome> {
+    const request: SelectModelRequest = { tier, delete_others: deleteOthers };
+    try {
+      const { status, json } = await this.send("POST", "/models/select", request, SLOW_TIMEOUT_MS);
+      return readSelection(status, json);
+    } catch (error) {
+      // The daemon keeps working on a slow switch after we stop waiting for its reply.
+      if (error instanceof TimeoutError) return { kind: "started", progress: "" };
+      return { kind: "failed", message: "The daemon did not answer." };
     }
   }
 

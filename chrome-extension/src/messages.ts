@@ -1,5 +1,5 @@
 import type { Settings } from "./config";
-import type { BatchRequest, CorrectRequest, Feedback, HealthResponse } from "./shared";
+import type { BatchRequest, CorrectRequest, Feedback, HealthResponse, ModelTier } from "./shared";
 
 /** `blocked`: the daemon runs but refuses this extension's Origin. */
 export type DaemonState = "connecting" | "online" | "loading" | "offline" | "blocked";
@@ -16,7 +16,11 @@ export type PageMessage =
 /** Popup → background. */
 export type PopupMessage =
   | { type: "status"; recheck?: boolean }
-  | { type: "update-settings"; patch: Partial<Settings> };
+  | { type: "update-settings"; patch: Partial<Settings> }
+  /** Answered with `ModelsResponse | null`. */
+  | { type: "models" }
+  /** Answered with `SelectOutcome`. The popup follows a long switch itself, because Chrome may stop the worker. */
+  | { type: "select-model"; tier: ModelTier; deleteOthers: boolean };
 
 export interface CorrectionReply {
   reply: unknown;

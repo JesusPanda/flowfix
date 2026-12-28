@@ -1,13 +1,13 @@
 /** Just enough of Obsidian to load the plugin outside the app. */
 export const requests: { url: string; method?: string; body?: string }[] = [];
-export let respond: (url: string) => { status: number; json: unknown } = () => {
+export let respond: (url: string, body?: string) => { status: number; json: unknown } = () => {
   throw new Error("net::ERR_CONNECTION_REFUSED");
 };
 export const setResponder = (fn: typeof respond): void => void (respond = fn);
 
 export const requestUrl = async (r: { url: string; method?: string; body?: string }) => {
   requests.push(r);
-  return respond(r.url);
+  return respond(r.url, r.body);
 };
 export const debounce = <A extends unknown[]>(fn: (...a: A) => void, ms: number) => {
   let timer: ReturnType<typeof setTimeout>;
@@ -18,7 +18,55 @@ export const debounce = <A extends unknown[]>(fn: (...a: A) => void, ms: number)
 };
 export const getAllTags = (cache: { tags?: { tag: string }[] }) => cache.tags?.map((t) => t.tag) ?? null;
 export const parseFrontMatterAliases = (fm: { aliases?: string[] } | null) => fm?.aliases ?? null;
-export class Notice {}
+export const notices: string[] = [];
+export class Notice {
+  constructor(message: string) {
+    notices.push(message);
+  }
+}
+
+/** The few helpers Obsidian adds to elements that the settings use. */
+const el = <T extends HTMLElement>(node: T): T =>
+  Object.assign(node, {
+    empty: () => node.replaceChildren(),
+    setText: (text: string) => void (node.textContent = text),
+    toggleClass: (cls: string, on: boolean) => void node.classList.toggle(cls, on),
+    createDiv: (o: { cls?: string } = {}) => {
+      const div = el(document.createElement("div"));
+      if (o.cls) div.className = o.cls;
+      node.append(div);
+      return div;
+    },
+  });
+
+/** A settings row with real form elements. Needs jsdom. */
+export class Setting {
+  descEl = el(document.createElement("div"));
+  selectEl = document.createElement("select");
+  buttonEl = document.createElement("button");
+  addDropdown(build: (d: any) => void): this {
+    const { selectEl } = this;
+    const dropdown = {
+      addOption: (value: string, label: string) => (selectEl.append(new Option(label, value)), dropdown),
+      setValue: (value: string) => ((selectEl.value = value), dropdown),
+      setDisabled: (off: boolean) => ((selectEl.disabled = off), dropdown),
+      onChange: (fn: (value: string) => void) => (selectEl.addEventListener("change", () => fn(selectEl.value)), dropdown),
+    };
+    build(dropdown);
+    return this;
+  }
+  addButton(build: (b: any) => void): this {
+    const { buttonEl } = this;
+    const button = {
+      setCta: () => button,
+      setButtonText: (text: string) => ((buttonEl.textContent = text), button),
+      setDisabled: (off: boolean) => ((buttonEl.disabled = off), button),
+      onClick: (fn: () => void) => (buttonEl.addEventListener("click", fn), button),
+    };
+    build(button);
+    return this;
+  }
+}
 
 export class PluginSettingTab {
   constructor(public app: unknown, public plugin: { settings: object }) {}

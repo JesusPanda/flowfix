@@ -21,6 +21,8 @@ let seen: { path: string; body: any }[] = [];
 let instance = "a";
 let modelReady = true;
 let delay = 0;
+let models: { status: number; json: unknown } = { status: 200, json: {} };
+let selection = models;
 
 async function listen(onPort = 0): Promise<void> {
   server = createServer((req, res) => {
@@ -33,7 +35,9 @@ async function listen(onPort = 0): Promise<void> {
         setTimeout(() => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(json)), path === "/health" ? 0 : delay);
       if (path === "/health") {
         reply(200, { status: "ok", model: "m", device: "cuda:0", vram_mb: 1, ready: modelReady, version: "1", instance_id: instance });
-      } else if (path === "/correct") {
+      } else if (path === "/models") reply(models.status, models.json);
+      else if (path === "/models/select") reply(selection.status, selection.json);
+      else if (path === "/correct") {
         reply(200, { doc_version: 7, action: "replace", replacement: "the", confidence: 0.99, reason: "non_word:x", latency_ms: 1 });
       } else reply(200, { ok: true });
     });
@@ -109,4 +113,45 @@ it("limits requests in flight and gives up on slow ones without going offline", 
   expect(replies).toEqual([null, null, null, null, null]);
   expect(count("/correct")).toBe(3);
   expect(client.state).toBe("online");
+});
+
+it("reads the models, and reports none for an old or missing daemon", async () => {
+  const json = { active_tier: "medium", status: "ok", progress: "", tiers: [] };
+  models = { status: 200, json };
+  expect(await client.getModels()).toEqual(json);
+  models = { status: 404, json: { detail: "Not Found" } };
+  expect(await client.getModels()).toBeNull();
+  models = { status: 200, json: { ok: true } };
+  expect(await client.getModels()).toBeNull();
+  await close();
+  expect(await client.getModels()).toBeNull();
+});
+
+it("selects a model and tells the possible answers apart", async () => {
+  const done = { ok: true, active_tier: "large", status: "ok", deleted_tiers: ["medium"], freed_mb: 64.8, model: "x", vram_mb: 255 };
+  selection = { status: 200, json: done };
+  expect(await client.selectModel("large")).toEqual({ kind: "done", reply: done });
+  expect(seen.at(-1)).toEqual({ path: "/models/select", body: { tier: "large", delete_others: true } });
+  await client.selectModel("small", false);
+  expect(seen.at(-1)!.body).toEqual({ tier: "small", delete_others: false });
+
+  selection = { status: 202, json: { ok: true, active_tier: "medium", status: "downloading", progress: "Downloading Large" } };
+  expect(await client.selectModel("large")).toEqual({ kind: "started", progress: "Downloading Large" });
+  selection = { status: 409, json: { detail: "model switch already in progress" } };
+  expect(await client.selectModel("large")).toEqual({ kind: "busy" });
+  selection = { status: 500, json: { ok: false, status: "error", detail: "OSError: disk full" } };
+  expect(await client.selectModel("large")).toEqual({ kind: "failed", message: "OSError: disk full" });
+  selection = { status: 404, json: { detail: "Not Found" } };
+  expect(await client.selectModel("large")).toMatchObject({ kind: "failed", message: expect.stringContaining("Update it") });
+  await close();
+  expect(await client.selectModel("large")).toEqual({ kind: "failed", message: "The daemon did not answer." });
+});
+
+it("treats a reply that takes too long as a switch that goes on", async () => {
+  vi.useFakeTimers();
+  const silent = new DaemonClient(() => new Promise(() => {}), () => "http://127.0.0.1:1", () => {}, () => {});
+  const outcome = silent.selectModel("large");
+  await vi.advanceTimersByTimeAsync(10_000);
+  vi.useRealTimers();
+  expect(await outcome).toEqual({ kind: "started", progress: "" });
 });

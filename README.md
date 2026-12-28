@@ -14,11 +14,13 @@ A local, GPU-accelerated, real-time, context-aware typo and real-word auto-corre
 
 Selected from a 37-model multi-GPU benchmark on RTX 5080 (16 GB) and RTX 3060 (12 GB) ([docs/benchmark-report.md](docs/benchmark-report.md)):
 
-| Tier | Flag | Params | VRAM | F0.5 | Precision | Non-Word | Real-Word | Broken / 1k | Latency (5080 / 3060) |
+| Tier | Flag | Params | Disk (BF16) | F0.5 | Precision | Non-Word | Real-Word | Broken / 1k | Latency (5080 / 3060) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Small** *(low-RAM / weak PCs)* | `--tier small` | 17.3M | **67 MB** | 92.48% | **99.0%** | 79.2% | 54.4% | 0.97 | **~7.6 ms** (3060) |
-| **Medium** *(best size/quality)* | `--tier medium` | 32.5M | **124 MB** | 93.94% | **99.1%** | 81.5% | 66.2% | **0.00** | **9.2 ms / 9.3 ms** |
-| **Large** *(default, best overall)* | `--tier large` | 125.2M | **488 MB** | **94.86%** | **98.7%** | 82.9% | **79.4%** | **0.00** | **9.0 ms / 10.1 ms** |
+| **Small** *(low-RAM / weak PCs)* | `--tier small` | 17.3M | **58 MB** (46 MB zip) | 92.48% | **99.0%** | 79.2% | 54.4% | 0.97 | **~7.6 ms** (3060) |
+| **Medium** *(default, recommended)* | `--tier medium` | 32.5M | **99 MB** (79 MB zip) | 93.94% | **99.1%** | 81.5% | 66.2% | **0.00** | **9.2 ms / 9.3 ms** |
+| **Large** *(max accuracy)* | `--tier large` | 125.2M | **313 MB** (249 MB zip) | **94.86%** | **98.7%** | 82.9% | **79.4%** | **0.00** | **9.0 ms / 10.1 ms** |
+
+You don't need to keep all three models on disk. Switch tiers anytime from **Obsidian Settings → FlowFix** or the **Chrome Extension popup**: FlowFix downloads the selected model pack from GitHub Releases, hot-swaps to it on your GPU, and automatically deletes the other unused checkpoints.
 
 ## Repository Layout
 
@@ -37,15 +39,17 @@ Selected from a 37-model multi-GPU benchmark on RTX 5080 (16 GB) and RTX 3060 (1
 ### 1. Start the Local Daemon
 
 ```powershell
-# Large tier (default — RoBERTa Two-Tower, 488 MB VRAM, ~9 ms)
+# Default: Medium tier (Ettin-32M Two-Tower, ~99 MB, ~9.2 ms) — or whatever tier you last picked in Obsidian/Chrome
 .\scripts\start-daemon.ps1
 
-# Medium tier (Ettin-32M Two-Tower, 124 MB VRAM, ~9.2 ms)
-.\scripts\start-daemon.ps1 -Tier medium
-
-# Small tier (Ettin-17M Two-Tower, 67 MB VRAM, ~7.6 ms — great for weak PCs)
-.\scripts\start-daemon.ps1 -Tier small -Device cuda:1
+# Or force a specific tier on startup:
+.\scripts\start-daemon.ps1 -Tier small
+.\scripts\start-daemon.ps1 -Tier large
 ```
+
+### 2. Automated GitHub Builds & Releases
+
+Every push to `master` runs [`.github/workflows/build-and-release.yml`](.github/workflows/build-and-release.yml) to build and test both the **Obsidian plugin** (192 tests) and the **Chrome MV3 extension** (151 tests), uploading downloadable bundles as workflow artifacts. Tagging `v*` (or running the workflow manually with `create_release=true`) publishes `flowfix-obsidian-plugin.zip`, BRAT-compatible `main.js`/`manifest.json`/`styles.css`, and `flowfix-chrome-extension.zip` directly to GitHub Releases.
 
 ### 2. Retrain Any Tier (~3–4 min on a single GPU)
 

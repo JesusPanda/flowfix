@@ -6,6 +6,14 @@ export { DEFAULT_SETTINGS as PLUGIN_DEFAULTS, parseWordList } from "../../obsidi
 export { inlineProtectedRanges, lineContext, overlaps, type Range } from "../../obsidian-plugin/src/markdown";
 export { Memory } from "../../obsidian-plugin/src/memory";
 export {
+  ModelSwitcher,
+  readModels,
+  readSelection,
+  TIERS,
+  type ModelsApi,
+  type SelectOutcome,
+} from "../../obsidian-plugin/src/models";
+export {
   errorTypeOf,
   type BatchRequest,
   type BatchResponse,
@@ -15,6 +23,9 @@ export {
   type ErrorType,
   type Feedback,
   type HealthResponse,
+  type ModelsResponse,
+  type ModelTier,
+  type SelectModelRequest,
   type VaultVocab,
 } from "../../obsidian-plugin/src/protocol";
 export { BackspaceLearner, isLearnable, TypingRun, type LearnedPair } from "../../obsidian-plugin/src/typing";

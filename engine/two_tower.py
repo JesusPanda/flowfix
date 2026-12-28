@@ -124,8 +124,9 @@ class TwoTowerRankerModel(nn.Module):
         last_hidden = out.hidden_states[-1]  # (B, L, H)
         bsz = input_ids.size(0)
         batch_idx = torch.arange(bsz, device=input_ids.device)
-        mask_h = last_hidden[batch_idx, mask_positions].float()  # (B, H)
-        ctx_vec = F.normalize(self.ctx_proj(mask_h), p=2, dim=-1)  # (B, D)
+        head_dtype = self.ctx_proj[0].weight.dtype
+        mask_h = last_hidden[batch_idx, mask_positions].to(head_dtype)  # (B, H)
+        ctx_vec = F.normalize(self.ctx_proj(mask_h).float(), p=2, dim=-1)  # (B, D)
         mask_logits = out.logits[batch_idx, mask_positions].float()  # (B, V)
         mask_log_probs = F.log_softmax(mask_logits, dim=-1)
         return ctx_vec, mask_log_probs
@@ -145,11 +146,12 @@ class TwoTowerRankerModel(nn.Module):
         cand_mlm_delta: torch.Tensor,     # (B, K)  mlm_lp - orig_mlm_lp
     ) -> torch.Tensor:
         bsz, k, lc = cand_chars.shape
-        typed_vec = self.char_encoder(typed_chars)  # (B, D)
-        cand_vec = self.char_encoder(cand_chars.view(bsz * k, lc)).view(bsz, k, -1)  # (B, K, D)
+        head_dtype = self.fusion_head[0].weight.dtype
+        typed_vec = self.char_encoder(typed_chars).float()  # (B, D)
+        cand_vec = self.char_encoder(cand_chars.view(bsz * k, lc)).view(bsz, k, -1).float()  # (B, K, D)
 
-        ctx_sim = (cand_vec * ctx_vec.unsqueeze(1)).sum(dim=-1) * self.ctx_scale  # (B, K)
-        typed_sim = (cand_vec * typed_vec.unsqueeze(1)).sum(dim=-1) * self.char_scale  # (B, K)
+        ctx_sim = (cand_vec * ctx_vec.float().unsqueeze(1)).sum(dim=-1) * self.ctx_scale.float()  # (B, K)
+        typed_sim = (cand_vec * typed_vec.unsqueeze(1)).sum(dim=-1) * self.char_scale.float()  # (B, K)
 
         feats = torch.stack(
             [
@@ -165,8 +167,8 @@ class TwoTowerRankerModel(nn.Module):
                 cand_mlm_delta / 5.0,
             ],
             dim=-1,
-        )  # (B, K, 10)
-        residual = self.fusion_head(feats).squeeze(-1)  # (B, K)
+        ).to(head_dtype)  # (B, K, 10)
+        residual = self.fusion_head(feats).squeeze(-1).float()  # (B, K)
         # Residual connection around strong calibrated base score for rock-solid convergence
         return cand_mlm_lp + cand_channel_lp + residual
 
@@ -185,15 +187,16 @@ class TwoTowerScorer(BaseContextScorer):
         meta = json.loads((ckpt / "ranker_config.json").read_text(encoding="utf-8"))
         self.backbone_id = meta["backbone_id"]
         self.tokenizer = AutoTokenizer.from_pretrained(str(ckpt), trust_remote_code=True)
+        load_dtype = torch.bfloat16 if device.startswith("cuda") else torch.float32
         self.model = TwoTowerRankerModel(
             backbone_id=self.backbone_id,
             proj_dim=meta.get("proj_dim", 256),
             trust_remote_code=True,
-            dtype=torch.float32,
+            dtype=load_dtype,
         )
         state = torch.load(ckpt / "two_tower_weights.pt", map_location="cpu", weights_only=True)
         self.model.load_state_dict(state)
-        self.model.to(device).eval()
+        self.model.to(device=device, dtype=load_dtype).eval()
         if device.startswith("cuda"):
             torch.cuda.synchronize(device)
         self.load_time_s = time.perf_counter() - t0
