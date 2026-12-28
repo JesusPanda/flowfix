@@ -40,6 +40,32 @@
   color: var(--text-error);
 }
 
+.flowfix-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
 .flowfix-status.is-inactive {
   color: var(--text-faint);
+}
+
+.flowfix-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background-color: var(--text-faint);
+}
+
+.flowfix-dot.is-on {
+  background-color: var(--color-green, #22c55e);
+}
+
+.flowfix-dot.is-loading {
+  background-color: var(--color-yellow, #eab308);
+}
+
+.flowfix-dot.is-off {
+  background-color: var(--text-faint);
 }

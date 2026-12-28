@@ -162,7 +162,8 @@ describe("settings row", () => {
     expect([row.selectEl.disabled, row.buttonEl.disabled, row.buttonEl.textContent]).toEqual([true, true, "Switching…"]);
     await vi.waitFor(() => expect(stub.notices).toEqual(["FlowFix: Now using Large. Freed 65 MB from removed models."]));
     expect(JSON.parse(posts()[0]!.body!)).toEqual({ tier: "large", delete_others: true });
-    await vi.waitFor(() => expect(plugin.status.textContent).toBe("FlowFix: large · 0 fixes"));
+    await vi.waitFor(() => expect(plugin.status.ariaLabel).toContain("large · 0 fixes"));
+    expect(plugin.status.textContent).toBe("FlowFix");
     expect([row.selectEl.value, row.buttonEl.disabled]).toEqual(["large", true]);
     plugin.onunload();
   });

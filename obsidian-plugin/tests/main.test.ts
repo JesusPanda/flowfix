@@ -14,7 +14,9 @@ const app = {
 it("loads, reports offline, connects, syncs, fixes and saves a rejection", async () => {
   const plugin = new (FlowFixPlugin as any)(app) as FlowFixPlugin & stub.Plugin;
   await plugin.onload();
-  await vi.waitFor(() => expect(plugin.status.textContent).toBe("FlowFix: offline"));
+  await vi.waitFor(() => expect(plugin.status.ariaLabel).toContain("offline"));
+  expect(plugin.status.textContent).toBe("FlowFix");
+  expect(plugin.status.querySelector(".flowfix-dot")!.classList.contains("is-off")).toBe(true);
 
   stub.setResponder((url) => ({
     status: 200,
@@ -36,17 +38,20 @@ it("loads, reports offline, connects, syncs, fixes and saves a rejection", async
     view.dispatch({ changes: { from: head, insert: ch }, selection: { anchor: head + 1 }, userEvent: "input.type" });
   }
   await vi.waitFor(() => expect(view.state.doc.toString()).toBe("the "));
-  expect(plugin.status.textContent).toMatch(/^FlowFix: tiny · \d+ ms · 1 fix$/);
+  expect(plugin.status.textContent).toBe("FlowFix");
+  expect(plugin.status.querySelector(".flowfix-dot")!.classList.contains("is-on")).toBe(true);
+  expect(plugin.status.ariaLabel).toMatch(/^FlowFix \(tiny · \d+ ms · 1 fix\)/);
 
   const command = plugin.commands["undo-last-fix"];
   expect(command.editorCheckCallback(true, { cm: view })).toBe(true);
   command.editorCheckCallback(false, { cm: view });
   expect(view.state.doc.toString()).toBe("teh ");
   await vi.waitFor(() => expect((plugin.stored as any).rejectedWords).toEqual(["teh"]));
-  expect(plugin.status.textContent).toMatch(/0 fixes$/);
+  expect(plugin.status.ariaLabel).toContain("0 fixes");
 
   plugin.commands["toggle"].callback();
-  await vi.waitFor(() => expect(plugin.status.textContent).toBe("FlowFix: off"));
+  await vi.waitFor(() => expect(plugin.status.ariaLabel).toContain("FlowFix: off"));
+  expect(plugin.status.querySelector(".flowfix-dot")!.classList.contains("is-off")).toBe(true);
 
   const names = JSON.stringify(plugin.tabs[0].getSettingDefinitions());
   for (const key of ["enabled", "daemonUrl", "fixNonWords", "fixRealWords", "nonWordThreshold", "realWordThreshold", "delayedWords", "protectProperNames", "ignoreList"]) {

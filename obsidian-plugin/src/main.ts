@@ -34,6 +34,7 @@ export default class FlowFixPlugin extends Plugin {
   client!: DaemonClient;
   private readonly memory = new Memory();
   private statusBar!: HTMLElement;
+  private statusDot!: HTMLElement;
   private settingTab: FlowFixSettingTab | null = null;
   private fixCount = 0;
   private lastVocab = "";
@@ -45,6 +46,11 @@ export default class FlowFixPlugin extends Plugin {
 
     this.statusBar = this.addStatusBarItem();
     this.statusBar.addClass("flowfix-status", "mod-clickable");
+    this.statusDot = document.createElement("span");
+    this.statusDot.className = "flowfix-dot is-off";
+    const label = document.createElement("span");
+    label.textContent = "FlowFix";
+    this.statusBar.append(this.statusDot, label);
     this.registerDomEvent(this.statusBar, "click", () => void this.toggle());
 
     this.client = new DaemonClient(
@@ -143,19 +149,30 @@ export default class FlowFixPlugin extends Plugin {
   }
 
   private renderStatus(): void {
-    if (!this.statusBar || !this.client) return;
+    if (!this.statusBar || !this.statusDot || !this.client) return;
     const { state, health, latencyMs } = this.client;
-    let text: string;
-    if (!this.settings.enabled) text = "FlowFix: off";
-    else if (state === "online") {
-      const parts = [health?.model ?? "ready"];
+    const isOn = this.settings.enabled && state === "online";
+    const isLoading = this.settings.enabled && (state === "connecting" || state === "loading");
+
+    this.statusDot.classList.toggle("is-on", isOn);
+    this.statusDot.classList.toggle("is-loading", isLoading);
+    this.statusDot.classList.toggle("is-off", !isOn && !isLoading);
+    this.statusBar.toggleClass("is-inactive", !isOn);
+
+    let detail: string;
+    if (!this.settings.enabled) {
+      detail = "FlowFix: off — Click to turn on";
+    } else if (state === "online") {
+      const modelName = (health?.model ?? "ready").split(/[\\/]/).pop() || "ready";
+      const parts = [modelName];
       if (latencyMs !== null) parts.push(`${Math.round(latencyMs)} ms`);
       parts.push(this.fixCount === 1 ? "1 fix" : `${this.fixCount} fixes`);
-      text = `FlowFix: ${parts.join(" · ")}`;
-    } else text = `FlowFix: ${state === "connecting" ? "connecting…" : state === "loading" ? "loading model…" : "offline"}`;
-    if (this.statusBar.textContent !== text) this.statusBar.setText(text);
-    this.statusBar.toggleClass("is-inactive", !this.settings.enabled || state !== "online");
-    this.statusBar.ariaLabel = this.settings.enabled ? "Click to turn FlowFix off" : "Click to turn FlowFix on";
+      detail = `FlowFix (${parts.join(" · ")}) — Click to turn off`;
+    } else {
+      const label = state === "connecting" ? "connecting…" : state === "loading" ? "loading model…" : "offline";
+      detail = `FlowFix: ${label} — Click to turn off`;
+    }
+    this.statusBar.ariaLabel = detail;
   }
 
   private async syncVocab(): Promise<void> {

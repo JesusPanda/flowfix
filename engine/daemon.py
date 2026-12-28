@@ -449,9 +449,10 @@ def create_app(
         return await call_next(request)
 
     def _health_payload() -> dict:
+        display_model = Path(state.model_id).name if ("/" in state.model_id or "\\" in state.model_id) else state.model_id
         return {
             "status": state.status,
-            "model": state.model_id,
+            "model": display_model,
             "tier": state.active_tier,
             "device": state.device,
             "vram_mb": state.vram_mb,
