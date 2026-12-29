@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Collection, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 from engine.candidates import Candidate, CandidateGenerator
-from engine.guards import preserve_casing, should_protect_word
+from engine.guards import is_in_protected_markdown_span, preserve_casing, should_protect_word, surface_form
 from engine.scorers import BaseContextScorer, ScoreRequest
 
 # Matches word-like spans (including Unicode accented letters like Björn/Chloé) along with offsets
@@ -41,6 +41,9 @@ class EngineConfig:
     enable_real_word_fixes: bool = True
     # Easy-first 2-pass sentence correction (Pass 1: non-words, Pass 2: real-words on clean ctx)
     two_pass_sentence: bool = True
+    # Merge adjacent tokens that were accidentally split by a stray space ("to gether" -> "together")
+    enable_merge: bool = True
+    merge_margin: float = 3.0
 
 
 @dataclass
@@ -389,13 +392,7 @@ class FlowFixEngine:
                 )
 
         if margin >= required_margin:
-            # Preserve casing unless it's a pronoun contraction like "I'm"
-            rep = best_cand.word
-            if rep.lower() in {"i'm", "i've", "i'd", "i'll"}:
-                rep = "I" + rep[1:]
-            else:
-                rep = preserve_casing(target_word, rep)
-
+            rep = surface_form(target_word, best_cand.word)
             return WordDecision(
                 action="replace",
                 original=target_word,
@@ -421,11 +418,15 @@ class FlowFixEngine:
     def correct_text(self, text: str) -> Tuple[str, List[Dict]]:
         """Correct a full sentence/paragraph using easy-first 2-pass decoding.
 
+        Pass 0: Merge accidentally split words ("to gether" -> "together").
         Pass 1: Fix confident non-word typos left-to-right (cleaning dirty context!).
         Pass 2: Check real-word errors on the cleaned context (with full left+right context).
         """
         current = text
         applied: List[Dict] = []
+
+        if self.config.enable_merge and self.scorer is not None and self.scorer.is_joint_ranker:
+            current = self._merge_pass(current, applied)
 
         # Pass 1: Non-words first (so dirty neighbor words don't confuse real-word scoring)
         passes = [False, True] if (self.config.two_pass_sentence and self.config.enable_real_word_fixes) else [self.config.enable_real_word_fixes]
@@ -474,3 +475,85 @@ class FlowFixEngine:
                     idx += 1
 
         return current, applied
+
+    def _merge_pass(self, text: str, applied: List[Dict]) -> str:
+        """Join adjacent tokens that were one word, before per-token passes can "fix" the halves apart."""
+        pos = 0
+        while True:
+            matches = list(TOKEN_RE.finditer(text, pos))
+            merged = False
+            for m1, m2 in zip(matches, matches[1:]):
+                if text[m1.end() : m2.start()] != " ":
+                    continue
+                dec = self.merge_pair(text[: m1.start()], m1.group(0), m2.group(0), text[m2.end() :])
+                if dec is None or dec.action != "replace":
+                    continue
+                applied.append(
+                    {
+                        "original": dec.original,
+                        "replacement": dec.replacement,
+                        "reason": dec.reason,
+                        "confidence": dec.confidence,
+                        "latency_ms": dec.latency_ms,
+                    }
+                )
+                text = text[: m1.start()] + dec.replacement + text[m2.end() :]
+                pos = m1.start() + len(dec.replacement)
+                merged = True
+                break
+            if not merged:
+                return text
+
+    def merge_pair(self, text_before: str, a: str, b: str, text_after: str) -> Optional[WordDecision]:
+        """Decide whether typed "a b" should be one word. None when it is not even a plausible merge."""
+        t0 = time.perf_counter()
+        phrase = f"{a} {b}"
+        found = self.candidates.merge_candidates(a, b)
+        if found is None:
+            return None
+        both_known, cands = found
+        p_low = phrase.lower()
+        cands = [
+            c for c in cands
+            if c.source != "merge" or (p_low, c.word.lower()) not in self.rejected_pairs
+        ]
+        if not any(c.source == "merge" for c in cands):
+            return None
+        gen = self.candidates
+        allowlist = _AnyOf(self.personal_allowlist, gen.custom_protected)
+        for word, before, after in ((a, text_before, f" {b}{text_after}"), (b, f"{text_before}{a} ", text_after)):
+            if len(word) == 1 and word in "aAiI":
+                # A stray one-letter half ("a bout", "I nside") is what a merge repairs,
+                # so exempt ONLY single_char while keeping markdown/syntax/allowlist guards.
+                if is_in_protected_markdown_span(before, after):
+                    return None
+                if before and before[-1] in "#@/\\~_.":
+                    return None
+                if word in allowlist or word.lower() in allowlist:
+                    return None
+                continue
+            if should_protect_word(
+                word,
+                text_before=before,
+                text_after=after,
+                known_dict=gen.known_words,
+                vault_terms=gen.vault_protected_non_words,
+                personal_allowlist=allowlist,
+                protect_proper_names=self.config.protect_proper_names,
+            )[0]:
+                return None
+        scores = self._score([ScoreRequest(text_before, phrase, text_after, cands, both_known)])[0]
+        ranked = sorted(cands, key=lambda c: scores[c.word], reverse=True)
+        best, margin = ranked[0], scores[ranked[0].word] - scores[cands[0].word]
+        need = self.config.merge_margin if both_known else self.config.non_word_margin
+        replace = best.source == "merge" and margin >= need
+        return WordDecision(
+            action="replace" if replace else "keep",
+            original=phrase,
+            replacement=preserve_casing(a, best.word) if replace else phrase,
+            confidence=round(1.0 / (1.0 + math.exp(-max(-25.0, min(25.0, margin - need + 2.0)))), 4),
+            reason="split_merge:merge" if replace else "below_margin",
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            is_known_word=both_known,
+            candidates=[(c.word, round(scores[c.word], 3)) for c in ranked[:5]],
+        )

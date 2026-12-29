@@ -312,6 +312,13 @@ def preserve_casing(original: str, replacement: str) -> str:
         return replacement
     if original.isupper() and len(original) > 1:
         return replacement.upper()
-    if original[0].isupper() and original[1:].islower():
+    if original[0].isupper() and (len(original) == 1 or original[1:].islower()):
         return replacement[0].upper() + replacement[1:]
     return replacement
+
+
+def surface_form(original: str, replacement: str) -> str:
+    """The text a replacement takes on the page: original's casing, with the pronoun I capitalized."""
+    if replacement.lower() in {"i'm", "i've", "i'd", "i'll"}:
+        return "I" + replacement[1:]
+    return preserve_casing(original, replacement)

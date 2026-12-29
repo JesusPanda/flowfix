@@ -18,7 +18,14 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from engine.model_manager import TIER_ORDER, TIER_SPECS, checkpoint_path, download_tier_if_needed
+from engine.model_manager import (
+    TIER_ORDER,
+    TIER_SPECS,
+    checkpoint_path,
+    download_tier_if_needed,
+    has_checkpoint_weights,
+)
+from engine.two_tower import load_two_tower_weights, save_two_tower_int8_safetensors
 
 
 def ensure_backbone_config(ckpt_dir: Path, hf_backbone: str) -> None:
@@ -53,17 +60,29 @@ def verify_offline_load(ckpt_dir: Path, tier: str) -> None:
         shutil.rmtree(empty_hf, ignore_errors=True)
 
 
-def convert_to_bf16(ckpt_dir: Path) -> float:
-    weights_path = ckpt_dir / "two_tower_weights.pt"
-    state = torch.load(weights_path, map_location="cpu", weights_only=True)
+def convert_to_compact(ckpt_dir: Path, use_int8: bool = True) -> float:
+    """Convert staged checkpoint copy to compact INT8 .safetensors (default) or BF16 .pt."""
+    sf_path = ckpt_dir / "two_tower_weights.safetensors"
+    pt_path = ckpt_dir / "two_tower_weights.pt"
+    if use_int8:
+        if sf_path.exists() and not pt_path.exists():
+            return sf_path.stat().st_size / (1024.0 * 1024.0)
+        state = load_two_tower_weights(ckpt_dir, load_dtype=torch.float32)
+        mb = save_two_tower_int8_safetensors(state, sf_path)
+        if pt_path.exists():
+            pt_path.unlink()
+        return mb
+    state = load_two_tower_weights(ckpt_dir, load_dtype=torch.bfloat16)
     bf16_state = {
         k: (v.to(torch.bfloat16) if torch.is_floating_point(v) else v)
         for k, v in state.items()
     }
-    tmp = weights_path.with_suffix(".bf16.tmp")
+    tmp = pt_path.with_suffix(".bf16.tmp")
     torch.save(bf16_state, tmp)
-    tmp.replace(weights_path)
-    return weights_path.stat().st_size / (1024.0 * 1024.0)
+    tmp.replace(pt_path)
+    if sf_path.exists():
+        sf_path.unlink()
+    return pt_path.stat().st_size / (1024.0 * 1024.0)
 
 
 def zip_checkpoint(ckpt_dir: Path, out_zip: Path) -> float:
@@ -76,10 +95,11 @@ def zip_checkpoint(ckpt_dir: Path, out_zip: Path) -> float:
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--tag", default="models-v1")
+    p.add_argument("--tag", default="models-v2")
     p.add_argument("--repo", default="JesusPanda/flowfix")
     p.add_argument("--upload", action="store_true", help="Create/update GitHub release and upload model zips")
     p.add_argument("--fetch-missing", action="store_true", help="Download missing tiers from existing release before repacking")
+    p.add_argument("--bf16-pt", action="store_true", help="Keep legacy BF16 .pt instead of deduplicated INT8 .safetensors")
     args = p.parse_args()
 
     out_dir = Path(tempfile.mkdtemp(prefix="flowfix_release_"))
@@ -89,8 +109,11 @@ def main() -> None:
         for tid in TIER_ORDER:
             spec = TIER_SPECS[tid]
             local_ckpt = checkpoint_path(tid, ROOT)
-            if (local_ckpt / "two_tower_weights.pt").exists():
-                ckpt = local_ckpt
+            staged_ckpt = work_root / f"stage_{tid}"
+            if has_checkpoint_weights(local_ckpt):
+                # Never mutate or delete the local training checkpoint in-place; stage a copy first
+                shutil.copytree(local_ckpt, staged_ckpt)
+                ckpt = staged_ckpt
             elif args.fetch_missing:
                 p_str, arch = download_tier_if_needed(tid, root=work_root)
                 if arch != "two_tower":
@@ -101,12 +124,13 @@ def main() -> None:
                 print(f"Skipping {tid}: not found at {local_ckpt}")
                 continue
             ensure_backbone_config(ckpt, spec.hf_backbone)
-            mb_w = convert_to_bf16(ckpt)
+            mb_w = convert_to_compact(ckpt, use_int8=not args.bf16_pt)
             verify_offline_load(ckpt, tid)
             zpath = out_dir / spec.asset_name
             mb_z = zip_checkpoint(ckpt, zpath)
             zips.append(zpath)
-            print(f"[{tid}] BF16 weights={mb_w:.1f} MB -> {spec.asset_name}={mb_z:.1f} MB", flush=True)
+            fmt = "BF16 .pt" if args.bf16_pt else "INT8 .safetensors"
+            print(f"[{tid}] {fmt} weights={mb_w:.1f} MB -> {spec.asset_name}={mb_z:.1f} MB", flush=True)
 
         if args.upload and zips:
             view = subprocess.run(["gh", "release", "view", args.tag, "--repo", args.repo], capture_output=True)
@@ -116,7 +140,7 @@ def main() -> None:
                         "gh", "release", "create", args.tag,
                         "--repo", args.repo,
                         "--title", f"FlowFix {args.tag}",
-                        "--notes", "FlowFix v0.1.0: Obsidian plugin, Chrome MV3 extension, and Small/Medium/Large self-contained Two-Tower model packs.",
+                        "--notes", "FlowFix v2 self-contained deduplicated INT8 Two-Tower model packs (Small 17M, Medium 32M, Large 68M SpellEttin).",
                     ],
                     check=True,
                 )

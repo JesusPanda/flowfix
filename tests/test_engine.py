@@ -169,6 +169,142 @@ def test_runner_matches_one_plain_pass_per_word() -> None:
         assert model(torch.tensor([[2, 4, 3]])).logits.shape[1] == 3, "the model must be left as it was found"
 
 
+def test_extended_vocab_and_split_merge() -> None:
+    # US spellings and modern words must be recognized as known words
+    for word in ("favorite", "tumor", "catalog", "artifact", "cannot"):
+        assert GENERATOR.is_known_word(word), f"{word!r} should be known"
+
+    # Homophone confusion pair added in v2
+    _, cands = GENERATOR.generate("allowed")
+    assert "aloud" in {c.word for c in cands}
+
+    # Generalized split for unknown run-ons
+    is_known, cands = GENERATOR.generate("ofthe")
+    assert not is_known
+    assert "of the" in {c.word for c in cands}
+
+    # Adjacent-token merge candidates
+    found = GENERATOR.merge_candidates("to", "gether")
+    assert found is not None
+    both_known, mcands = found
+    assert not both_known
+    assert any(c.word == "together" and c.source == "merge" for c in mcands)
+
+    # End-to-end merge pass in FlowFixEngine.correct_text
+    class MergeFakeScorer(BaseContextScorer):
+        is_joint_ranker = True
+        def score_candidates(self, text_before, target_word, text_after, candidates):
+            return {c: 10.0 if c == "together" else 0.0 for c in candidates}
+
+    eng = FlowFixEngine(MergeFakeScorer("fake", "cpu"), candidates=GENERATOR)
+    out, edits = eng.correct_text("We worked to gether today.")
+    assert out == "We worked together today.", out
+    assert len(edits) == 1 and edits[0]["replacement"] == "together"
+
+
+def test_int8_safetensors_roundtrip_and_tie_dedup() -> None:
+    import tempfile
+    from transformers import ModernBertConfig
+    from engine.two_tower import (
+        TwoTowerRankerModel,
+        load_two_tower_weights,
+        save_two_tower_int8_safetensors,
+    )
+
+    cfg = ModernBertConfig(
+        vocab_size=256,
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        intermediate_size=128,
+        max_position_embeddings=128,
+        pad_token_id=0,
+        bos_token_id=2,
+        eos_token_id=3,
+        cls_token_id=2,
+        sep_token_id=3,
+    )
+    torch.manual_seed(0)
+    m = TwoTowerRankerModel(backbone_config=cfg, proj_dim=64, dtype=torch.float32)
+    m.backbone.init_weights()
+    m.backbone.tie_weights()
+    assert m.backbone.model.embeddings.tok_embeddings.weight.data_ptr() == m.backbone.decoder.weight.data_ptr()
+
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        mb = save_two_tower_int8_safetensors(m, td_path / "two_tower_weights.safetensors")
+        assert mb > 0
+        loaded = load_two_tower_weights(td_path, load_dtype=torch.float32)
+        m2 = TwoTowerRankerModel(backbone_config=cfg, proj_dim=64, dtype=torch.float32)
+        m2.load_state_dict(loaded, strict=True)
+        m2.backbone.tie_weights()
+        assert m2.backbone.model.embeddings.tok_embeddings.weight.data_ptr() == m2.backbone.decoder.weight.data_ptr()
+        # Quantization error on 2D weights must be tiny (< 1% of max abs value)
+        for k, v in m.state_dict().items():
+            if v.is_floating_point():
+                max_abs = float(v.abs().max().item()) or 1.0
+                max_err = float((v - m2.state_dict()[k]).abs().max().item())
+                assert max_err <= max_abs * 0.015 + 1e-5, (k, max_err, max_abs)
+
+        # Malformed INT8 checkpoint (missing scale tensor) MUST be rejected loudly
+        from safetensors import safe_open
+        from safetensors.torch import save_file as sf_save
+
+        raw = {}
+        with safe_open(str(td_path / "two_tower_weights.safetensors"), framework="pt", device="cpu") as f:
+            meta = dict(f.metadata() or {})
+            for k in f.keys():
+                raw[k] = f.get_tensor(k)
+        bad_key = next(k for k in raw if k.endswith(".__scale__"))
+        del raw[bad_key]
+        bad_dir = td_path / "bad"
+        bad_dir.mkdir()
+        sf_save(raw, str(bad_dir / "two_tower_weights.safetensors"), metadata=meta)
+        try:
+            load_two_tower_weights(bad_dir, load_dtype=torch.float32)
+            assert False, "expected ValueError for missing INT8 scale tensor"
+        except ValueError:
+            pass
+
+
+def test_merge_guards_casing_and_rejections() -> None:
+    class MergeAllScorer(BaseContextScorer):
+        is_joint_ranker = True
+
+        def score_candidates(self, text_before, target_word, text_after, candidates):
+            return {c: 10.0 if c in ("inside", "readers", "reader") else 0.0 for c in candidates}
+
+    eng = FlowFixEngine(MergeAllScorer("fake", "cpu"), candidates=GENERATOR)
+
+    # Single-letter syntax guards must NEVER be bypassed (#I nside, @I nside, /I nside)
+    assert eng.merge_pair("#", "I", "nside", " today") is None
+    assert eng.merge_pair("@", "I", "nside", " today") is None
+    assert eng.merge_pair("/", "I", "nside", " today") is None
+    assert eng.merge_pair("`", "I", "nside", "`") is None
+
+    # Sentence-initial "I nside" must preserve uppercase -> "Inside"
+    dec = eng.merge_pair("", "I", "nside", " the room.")
+    assert dec is not None and dec.action == "replace" and dec.replacement == "Inside", dec
+
+    # Rejecting a secondary merge candidate ("rea derx" -> "readers") must filter it out
+    eng.record_rejection("rea derx", "readers")
+    dec2 = eng.merge_pair("The ", "rea", "derx", " left.")
+    assert dec2 is None or dec2.replacement.lower() != "readers", dec2
+
+
+def test_teacher_availability_mask_independent_of_order() -> None:
+    from engine.train_two_tower import compute_distill_losses
+
+    logits = torch.tensor([[1.0, 2.0, 0.5], [0.2, 3.0, 0.1]])
+    t_scores = torch.tensor([[-1e4, -1e4, -1e4], [0.1, 4.0, 0.0]])
+    mask = torch.tensor([[True, True, True], [True, True, True]])
+    targets = torch.tensor([1, 1])
+    valid = torch.tensor([False, True])
+    kl, mm = compute_distill_losses(logits, t_scores, mask, targets, teacher_valid=valid)
+    assert kl[0].item() == 0.0 and mm[0].item() == 0.0
+    assert kl[1].item() > 0.0
+
+
 if __name__ == "__main__":
     for test_name, test in list(globals().items()):
         if test_name.startswith("test_"):

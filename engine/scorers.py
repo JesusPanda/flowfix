@@ -158,7 +158,7 @@ class MaskedLMRunner:
             # tokenizer.json can carry the truncation and padding used in training.
             self._backend.no_truncation()
             self._backend.no_padding()
-        sample_sp, sample_ns = self._encode(" hello"), self._encode("hello")
+        sample_sp, sample_ns = self._encode(" the"), self._encode("the")
         self.uses_space_prefix = (sample_sp != sample_ns) and len(sample_sp) == 1
         self._word_cache: Dict[str, List[int]] = {}
 

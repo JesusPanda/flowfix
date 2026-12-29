@@ -30,6 +30,7 @@ from engine.model_manager import (
     delete_other_tiers,
     describe_tiers,
     download_tier_if_needed,
+    has_checkpoint_weights,
     is_checkpoint_installed,
     resolve_tier_runtime,
 )
@@ -117,7 +118,7 @@ def _infer_tier_from_model(model_id: str) -> str:
         return "small"
     if "32m" in low:
         return "medium"
-    if "roberta" in low:
+    if "68m" in low or "roberta" in low:
         return "large"
     return "medium"
 
@@ -222,11 +223,13 @@ class DaemonState:
         vram = round(scorer.vram_mb, 1) if self.device != "cpu" else None
         return scorer, vram
 
-    def _make_config(self, arch: str) -> EngineConfig:
+    def _make_config(self, arch: str, scorer: Optional[BaseContextScorer] = None) -> EngineConfig:
         cfg = EngineConfig()
         if arch == "two_tower":
-            cfg.non_word_margin = -0.5
-            cfg.real_word_margin = 1.6
+            nw_m = getattr(scorer, "calibrated_non_word_margin", None)
+            rw_m = getattr(scorer, "calibrated_real_word_margin", None)
+            cfg.non_word_margin = float(nw_m) if nw_m is not None else -0.5
+            cfg.real_word_margin = float(rw_m) if rw_m is not None else 1.6
         elif arch == "mlm":
             cfg.real_word_margin = 4.2
         return cfg
@@ -251,7 +254,7 @@ class DaemonState:
             self.model_progress = f"Loading {TIER_SPECS.get(self.active_tier, TIER_SPECS['medium']).label}..."
             scorer, self.vram_mb = self._build_and_warmup_scorer(self.model_id, self.architecture)
 
-            eng = FlowFixEngine(scorer=scorer, config=self._make_config(self.architecture))
+            eng = FlowFixEngine(scorer=scorer, config=self._make_config(self.architecture, scorer))
             self._restore_personal_state(eng)
             self.engine = eng
             self.status = "ok"
@@ -287,6 +290,9 @@ class DaemonState:
 
             # Unload previous scorer under engine lock before loading new one to keep peak VRAM tiny
             old_engine = self.engine
+            old_model_id = self.model_id
+            old_arch = self.architecture
+            old_tier = self.active_tier
             gc.unfreeze()
             with self.lock:
                 self.status = "loading"
@@ -294,13 +300,31 @@ class DaemonState:
                     old_engine.scorer.unload()
                     old_engine.scorer = None
 
-            with _long_lived_objects():
-                new_scorer, new_vram = self._build_and_warmup_scorer(new_model_id, new_arch)
-                new_eng = FlowFixEngine(
-                    scorer=new_scorer,
-                    config=self._make_config(new_arch),
-                    candidates=old_engine.candidates if old_engine is not None else None,
-                )
+            try:
+                with _long_lived_objects():
+                    new_scorer, new_vram = self._build_and_warmup_scorer(new_model_id, new_arch)
+                    new_eng = FlowFixEngine(
+                        scorer=new_scorer,
+                        config=self._make_config(new_arch, new_scorer),
+                        candidates=old_engine.candidates if old_engine is not None else None,
+                    )
+            except Exception:
+                # Attempt rollback to the previously working model so a corrupt replacement never bricks the daemon
+                if old_engine is not None and old_arch != "none":
+                    try:
+                        with _long_lived_objects():
+                            restored_scorer, restored_vram = self._build_and_warmup_scorer(old_model_id, old_arch)
+                            old_engine.scorer = restored_scorer
+                        with self.lock:
+                            self.engine = old_engine
+                            self.model_id = old_model_id
+                            self.architecture = old_arch
+                            self.active_tier = old_tier
+                            self.vram_mb = restored_vram
+                            self.status = "ok"
+                    except Exception:
+                        pass
+                raise
             # Preserve personal learning & vault vocab seamlessly across model swap
             if old_engine is not None:
                 new_eng.personal_allowlist = set(old_engine.personal_allowlist)
@@ -478,15 +502,18 @@ def create_app(
     device: str = "auto",
     port: int = 8765,
     state_file: Optional[Path] = None,
-    active_tier: str = "medium",
+    active_tier: Optional[str] = None,
     trust_remote_code: bool = True,
     load_async: bool = False,
     root_dir: Path = ROOT,
 ) -> FastAPI:
     device = resolve_device(device)
     st_file = state_file or (Path.home() / ".flowfix" / "personal_state.json")
-    if not model_id or not architecture:
-        tier_model, tier_arch = resolve_tier_runtime(active_tier, root=root_dir)
+    resolved_tier = active_tier or (_infer_tier_from_model(model_id) if model_id else "medium")
+    if model_id and not architecture:
+        architecture = "two_tower" if has_checkpoint_weights(Path(model_id)) else "mlm"
+    elif not model_id or not architecture:
+        tier_model, tier_arch = resolve_tier_runtime(resolved_tier, root=root_dir)
         model_id = model_id or tier_model
         architecture = architecture or tier_arch
 
@@ -496,7 +523,7 @@ def create_app(
         device=device,
         port=port,
         state_file=st_file,
-        active_tier=active_tier,
+        active_tier=resolved_tier,
         trust_remote_code=trust_remote_code,
         load_async=load_async,
         root_dir=root_dir,
@@ -749,10 +776,15 @@ def main() -> None:
 
     device = resolve_device(args.device)
     state_path = Path(args.state_file)
-    chosen_tier = args.tier or load_saved_tier(state_path, default="medium")
-    tier_model, tier_arch = resolve_tier_runtime(chosen_tier)
-    model_id = args.model or tier_model
-    arch = args.arch or tier_arch
+    if args.model:
+        chosen_tier: Optional[str] = args.tier or None
+        model_id = args.model
+        arch = args.arch
+    else:
+        chosen_tier = args.tier or load_saved_tier(state_path, default="medium")
+        tier_model, tier_arch = resolve_tier_runtime(chosen_tier)
+        model_id = tier_model
+        arch = args.arch or tier_arch
 
     app = create_app(
         model_id=model_id,

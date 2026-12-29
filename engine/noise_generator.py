@@ -371,6 +371,65 @@ REAL_WORD_CONFUSIONS: Dict[str, List[str]] = {
 }
 
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Contractions (clean -> missing-apostrophe typo variants)
+# ---------------------------------------------------------------------------
+CONTRACTION_TYPOS: Dict[str, List[str]] = {
+    "don't": ["dont"], "doesn't": ["doesnt"], "didn't": ["didnt"],
+    "can't": ["cant"], "couldn't": ["couldnt"], "wouldn't": ["wouldnt"], "shouldn't": ["shouldnt"],
+    "won't": ["wont"], "isn't": ["isnt"], "aren't": ["arent"], "wasn't": ["wasnt"], "weren't": ["werent"],
+    "hasn't": ["hasnt"], "haven't": ["havent"], "hadn't": ["hadnt"],
+    "i'm": ["im"], "i've": ["ive", "iv"], "i'd": ["id"], "i'll": ["ill"],
+    "you're": ["youre"], "you've": ["youve"], "you'd": ["youd"], "you'll": ["youll"],
+    "they're": ["theyre"], "they've": ["theyve"], "they'd": ["theyd"], "they'll": ["theyll"],
+    "we're": ["were"], "we've": ["weve"], "he's": ["hes"], "she's": ["shes"],
+    "it's": ["its"], "that's": ["thats"], "there's": ["theres"], "here's": ["heres"],
+    "what's": ["whats"], "who's": ["whos"], "where's": ["wheres"], "when's": ["whens"],
+    "how's": ["hows"], "let's": ["lets"],
+    "could've": ["couldve"], "would've": ["wouldve"], "should've": ["shouldve"],
+    "might've": ["mightve"], "must've": ["mustve"], "y'all": ["yall"],
+}
+
+# ---------------------------------------------------------------------------
+# Common 2-word phrases prone to missing-space merges when typing fast
+# ---------------------------------------------------------------------------
+MERGEABLE_BIGRAMS: Dict[Tuple[str, str], str] = {
+    ("a", "lot"): "alot",
+    ("every", "time"): "everytime",
+    ("in", "front"): "infront",
+    ("at", "least"): "atleast",
+    ("in", "fact"): "infact",
+    ("as", "well"): "aswell",
+    ("never", "mind"): "nevermind",
+    ("thank", "you"): "thankyou",
+    ("each", "other"): "eachother",
+    ("in", "case"): "incase",
+    ("of", "course"): "ofcourse",
+    ("no", "one"): "noone",
+    ("in", "the"): "inthe",
+    ("of", "the"): "ofthe",
+    ("to", "the"): "tothe",
+    ("on", "the"): "onthe",
+    ("at", "the"): "atthe",
+    ("for", "the"): "forthe",
+    ("and", "the"): "andthe",
+    ("to", "be"): "tobe",
+    ("it", "is"): "itis",
+    ("do", "not"): "donot",
+    ("have", "to"): "haveto",
+    ("want", "to"): "wantto",
+    ("going", "to"): "goingto",
+    ("need", "to"): "needto",
+    ("out", "of"): "outof",
+    ("kind", "of"): "kindof",
+    ("sort", "of"): "sortof",
+    ("every", "day"): "everyday",
+    ("may", "be"): "maybe",
+    ("any", "more"): "anymore",
+    ("in", "to"): "into",
+    ("a", "part"): "apart",
+}
+
 # Protected slang, casual abbreviations, and technical terms
 # ---------------------------------------------------------------------------
 DEFAULT_SLANG: Set[str] = {
@@ -430,8 +489,15 @@ class NoiseConfig:
     weight_double: float = 0.12
     weight_phonetic: float = 0.08
     weight_real_word: float = 0.12
+    weight_apostrophe: float = 0.10
+    # Probability of merging an eligible adjacent 2-word phrase into 1 token (missing space)
+    split_merge_prob: float = 0.25
     # Probability of applying a second edit to the same corrupted word (for 2-edit noise)
     second_edit_prob: float = 0.18
+    # Conditional probability (given a 2nd edit on len >= 6) of applying a 3rd edit (3-edit mangling)
+    third_edit_prob: float = 0.28
+    # Probability of injecting a clustered dirty-context burst (2-3 adjacent corrupted words)
+    dirty_burst_prob: float = 0.22
     # Minimum character length for non-real-word character edits
     min_word_len: int = 3
     # Protect capitalized non-sentence-initial words (proper nouns)
@@ -591,17 +657,35 @@ class NoiseGenerator:
             return None  # keep token-aligned for single-word edit
         return _match_case(word, rep)
 
+    def apply_apostrophe(self, word: str) -> Optional[str]:
+        low = word.lower()
+        options = CONTRACTION_TYPOS.get(low)
+        if not options:
+            return None
+        rep = self.rng.choice(options)
+        if low.startswith("i'") and self.rng.random() < 0.7:
+            return rep  # fast typists usually type lowercase 'im', 'ive', 'ill'
+        return _match_case(word, rep)
+
     def _choose_edit_type(self, word: str) -> str:
+        low = word.lower()
+        # Contractions strongly prefer missing-apostrophe errors when selected for corruption
+        if low in CONTRACTION_TYPOS and self.config.weight_apostrophe > 0:
+            if self.rng.random() < 0.72:
+                return "apostrophe"
         weights: Dict[str, float] = {
             "qwerty": self.config.weight_qwerty,
             "transpose": self.config.weight_transpose,
             "delete": self.config.weight_delete,
             "double": self.config.weight_double,
             "phonetic": self.config.weight_phonetic,
-            "real_word": self.config.weight_real_word if word.lower() in REAL_WORD_CONFUSIONS else 0.0,
+            "real_word": self.config.weight_real_word if low in REAL_WORD_CONFUSIONS else 0.0,
+            "apostrophe": self.config.weight_apostrophe if low in CONTRACTION_TYPOS else 0.0,
         }
         names = list(weights.keys())
         probs = list(weights.values())
+        if sum(probs) <= 0.0:
+            return "none"
         return self.rng.choices(names, weights=probs, k=1)[0]
 
     def corrupt_word(self, word: str) -> Tuple[str, str]:
@@ -610,6 +694,8 @@ class NoiseGenerator:
             return word, "none"
 
         edit_type = self._choose_edit_type(word)
+        if edit_type == "none":
+            return word, "none"
         dispatch = {
             "qwerty": self.apply_qwerty_sub,
             "transpose": self.apply_transpose,
@@ -617,6 +703,7 @@ class NoiseGenerator:
             "double": self.apply_double,
             "phonetic": self.apply_phonetic,
             "real_word": self.apply_real_word,
+            "apostrophe": self.apply_apostrophe,
         }
         mutated = dispatch[edit_type](word)
         if mutated is None or mutated == word:
@@ -626,9 +713,9 @@ class NoiseGenerator:
         if mutated is None or mutated == word:
             return word, "none"
 
-        # Occasionally inject a second edit on longer non-real-word tokens
+        # Occasionally inject a second (and third) edit on longer non-real-word tokens
         if (
-            edit_type != "real_word"
+            edit_type not in ("real_word", "apostrophe")
             and len(mutated) >= 5
             and self.rng.random() < self.config.second_edit_prob
         ):
@@ -637,6 +724,13 @@ class NoiseGenerator:
             if second and second != mutated and second != word:
                 mutated = second
                 edit_type = "multi"
+                # 3-edit clustered mangling on longer words (e.g. 'comprosoming', 'autocorretcinn')
+                if len(word) >= 6 and len(mutated) >= 5 and self.rng.random() < self.config.third_edit_prob:
+                    third_type = self.rng.choice(["qwerty", "transpose", "delete", "double"])
+                    third = dispatch[third_type](mutated)
+                    if third and third != mutated and third != word:
+                        mutated = third
+                        edit_type = "multi3"
 
         return mutated, edit_type
 
@@ -662,29 +756,90 @@ class NoiseGenerator:
         ):
             return " ".join(tokens), []
 
+        # Optional clustered dirty-context burst: pick 2-3 adjacent words to force-corrupt
+        burst_indices: Set[int] = set()
+        if len(tokens) >= 5 and self.rng.random() < self.config.dirty_burst_prob:
+            burst_len = self.rng.choice([2, 3])
+            start_i = self.rng.randint(0, len(tokens) - burst_len)
+            for bi in range(start_i, start_i + burst_len):
+                burst_indices.add(bi)
+
         noisy_tokens: List[str] = []
         edits: List[Dict[str, object]] = []
-        for idx, tok in enumerate(tokens):
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
             prev_tok = tokens[idx - 1] if idx > 0 else None
+
+            # Check eligible 2-word missing-space merge (e.g. "a lot" -> "alot", "in the" -> "inthe")
+            if idx + 1 < len(tokens) and self.config.split_merge_prob > 0:
+                tok2 = tokens[idx + 1]
+                m1 = _WORD_SPLIT_RE.match(tok)
+                m2 = _WORD_SPLIT_RE.match(tok2)
+                if m1 and m2 and not m1.group(3) and not m2.group(1):
+                    p1, c1, _ = m1.groups()
+                    _, c2, s2 = m2.groups()
+                    pair_key = (c1.lower(), c2.lower())
+                    merged: Optional[str] = None
+                    if (
+                        pair_key in MERGEABLE_BIGRAMS
+                        and not self.is_protected(tok, idx, prev_tok)
+                        and not self.is_protected(tok2, idx + 1, tok)
+                        and self.rng.random() < self.config.split_merge_prob
+                    ):
+                        merged = _match_case(c1, MERGEABLE_BIGRAMS[pair_key])
+                    elif (
+                        not self.is_protected(tok, idx, prev_tok)
+                        and not self.is_protected(tok2, idx + 1, tok)
+                        and c1.isalpha() and c2.isalpha()
+                        and c1.islower() and c2.islower()
+                        and len(c1) >= 2 and len(c2) >= 2
+                        and 5 <= len(c1) + len(c2) <= 13
+                        and self.rng.random() < (self.config.split_merge_prob * 0.08)
+                    ):
+                        merged = c1 + c2
+                    if merged:
+                        noisy_tokens.append(f"{p1}{merged}{s2}")
+                        edits.append(
+                            {
+                                "noisy": merged,
+                                "clean": f"{c1} {c2}",
+                                "type": "split_merge",
+                                "token_idx": len(noisy_tokens) - 1,
+                                "clean_span": (idx, idx + 2),
+                            }
+                        )
+                        idx += 2
+                        continue
+
+            in_burst = idx in burst_indices
             if (
                 self.is_protected(tok, idx, prev_tok)
-                or self.rng.random() >= self.config.word_noise_rate
+                or (not in_burst and self.rng.random() >= self.config.word_noise_rate)
             ):
                 noisy_tokens.append(tok)
+                idx += 1
                 continue
 
             m = _WORD_SPLIT_RE.match(tok)
             if not m:
                 noisy_tokens.append(tok)
+                idx += 1
                 continue
             prefix, core, suffix = m.groups()
-            if len(core) < self.config.min_word_len and core.lower() not in REAL_WORD_CONFUSIONS:
+            if (
+                len(core) < self.config.min_word_len
+                and core.lower() not in REAL_WORD_CONFUSIONS
+                and core.lower() not in CONTRACTION_TYPOS
+            ):
                 noisy_tokens.append(tok)
+                idx += 1
                 continue
 
             noisy_core, edit_type = self.corrupt_word(core)
             if edit_type == "none" or noisy_core == core:
                 noisy_tokens.append(tok)
+                idx += 1
                 continue
 
             noisy_tok = f"{prefix}{noisy_core}{suffix}"
@@ -694,18 +849,20 @@ class NoiseGenerator:
                     "noisy": noisy_core,
                     "clean": core,
                     "type": edit_type,
-                    "token_idx": idx,
+                    "token_idx": len(noisy_tokens) - 1,
+                    "clean_span": (idx, idx + 1),
                 }
             )
+            idx += 1
 
         return " ".join(noisy_tokens), edits
 
     def generate_edit_pairs(
         self,
         sentences: Sequence[str],
-        context_window: int = 8,
+        context_window: int = 16,
     ) -> List[EditPair]:
-        """Generate token-level training pairs from clean sentences.
+        """Generate token-level training pairs from clean sentences (preserving split/merge alignment).
 
         Returns list of EditPair(context_before, noisy_word, context_after,
         target_word, is_changed, edit_type).
@@ -715,18 +872,39 @@ class NoiseGenerator:
             clean_tokens = _TOKEN_CHUNK_RE.findall(sentence)
             noisy_sent, edits = self.corrupt_sentence(sentence)
             noisy_tokens = _TOKEN_CHUNK_RE.findall(noisy_sent)
-            edit_map = {int(e["token_idx"]): str(e["type"]) for e in edits}
+            edit_by_noisy_idx: Dict[int, Dict[str, object]] = {int(e["token_idx"]): e for e in edits}
 
-            if len(clean_tokens) != len(noisy_tokens):
+            # Reconstruct exact clean alignment for every noisy token (handles 2-to-1 merges cleanly!)
+            clean_pos = 0
+            aligned_clean: List[str] = []
+            aligned_ok = True
+            for n_idx, n_tok in enumerate(noisy_tokens):
+                ed = edit_by_noisy_idx.get(n_idx)
+                if ed is not None and "clean_span" in ed:
+                    c_start, c_end = ed["clean_span"]  # type: ignore[misc]
+                    if c_start != clean_pos or c_end > len(clean_tokens):
+                        aligned_ok = False
+                        break
+                    aligned_clean.append(" ".join(clean_tokens[c_start:c_end]))
+                    clean_pos = c_end
+                else:
+                    if clean_pos >= len(clean_tokens):
+                        aligned_ok = False
+                        break
+                    aligned_clean.append(clean_tokens[clean_pos])
+                    clean_pos += 1
+
+            if not aligned_ok or clean_pos != len(clean_tokens):
                 continue
 
-            for idx, (noisy_tok, clean_tok) in enumerate(zip(noisy_tokens, clean_tokens)):
+            for idx, (noisy_tok, clean_tok) in enumerate(zip(noisy_tokens, aligned_clean)):
                 start = max(0, idx - context_window)
                 end = min(len(noisy_tokens), idx + context_window + 1)
                 ctx_before = " ".join(noisy_tokens[start:idx])
                 ctx_after = " ".join(noisy_tokens[idx + 1:end])
-                is_changed = noisy_tok != clean_tok
-                edit_type = edit_map.get(idx, "none") if is_changed else "none"
+                ed = edit_by_noisy_idx.get(idx)
+                is_changed = (ed is not None) or (noisy_tok != clean_tok)
+                edit_type = str(ed["type"]) if ed is not None else "none"
                 pairs.append(
                     EditPair(
                         context_before=ctx_before,

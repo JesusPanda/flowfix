@@ -7,6 +7,7 @@ import re
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 from importlib import resources
+from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 import jellyfish
@@ -44,6 +45,7 @@ REAL_WORD_CONFUSION_GROUPS: List[Tuple[str, ...]] = [
     ("quiet", "quite", "quit"),
     ("lose", "loose", "loss"),
     ("affect", "effect"),
+    ("allowed", "aloud"),
     ("weather", "whether"),
     ("accept", "except"),
     ("advice", "advise"),
@@ -322,7 +324,7 @@ _CACHE_SIZE = 4096
 _POOL_CACHE_SIZE = 256
 
 
-@dataclass
+@dataclass(frozen=True)
 class Candidate:
     word: str
     channel_logp: float
@@ -352,6 +354,31 @@ class CandidateGenerator:
             low = c_word.lower()
             if low not in self.word_freq:
                 self.word_freq[low] = 5_000_000
+
+        # Google n-gram dictionary counts "cannot" mostly as "can not", leaving "cannot" looking rare
+        self.word_freq["cannot"] = max(self.word_freq.get("cannot", 0), 100_000_000)
+
+        # Supplement bundled dictionary with missing US spellings ("favorite", "tumor") and modern terms
+        extra_path = Path(__file__).parent / "extra_words.txt"
+        if extra_path.exists():
+            for line in extra_path.read_text(encoding="utf-8").splitlines():
+                parts = line.split()
+                if len(parts) == 2:
+                    w, cnt_i = parts[0], int(parts[1])
+                    if self.word_freq.get(w, 0) < cnt_i:
+                        self.word_freq[w] = cnt_i
+                        self.symspell.create_dictionary_entry(w, cnt_i)
+
+        # Bigram counts back generalized split search and split-phrase priors
+        self.bigram_freq: Dict[str, int] = {}
+        try:
+            bg_path = str(resources.files("symspellpy").joinpath("frequency_bigramdictionary_en_243_342.txt"))
+            with open(bg_path, encoding="utf-8-sig") as f:
+                for line in f:
+                    a, b, cnt = line.split()
+                    self.bigram_freq[f"{a} {b}"] = int(cnt)
+        except Exception:
+            pass
 
         self.total_freq: float = float(sum(self.word_freq.values())) or 1.0
         self.known_words: Set[str] = set(self.word_freq.keys())
@@ -491,7 +518,10 @@ class CandidateGenerator:
     def _freq_logp(self, word: str) -> float:
         low = word.lower()
         if " " in low:
-            # Split phrase: product of component priors
+            # Split phrase: prefer observed bigram frequency when available, else component product
+            bg = self.bigram_freq.get(low)
+            if bg:
+                return math.log(bg / self.total_freq)
             parts = low.split()
             return sum(self._freq_logp(p) for p in parts) - 1.5
         cnt = self.word_freq.get(low, 10_000)
@@ -510,12 +540,19 @@ class CandidateGenerator:
         t_low = typed.lower()
         c_low = cand.lower()
         if t_low == c_low:
-            # Staying as typed: high prior if known word, strong penalty if non-word (so 3-edit typos like 'comprosoming' still fix!)
-            return (0.0 if is_known else -13.5), 0.0
+            # Staying as typed: high prior if known word, calibrated penalty if non-word
+            # (paired with -14.0 OOV MLM floor -> -22.5 total: fixes 3-edit typos without
+            # forcing garbage guesses on unknown units/abbreviations!)
+            return (0.0 if is_known else -8.5), 0.0
 
         # Handle merged-word split like "alot" -> "a lot", "everytime" -> "every time"
         if " " in c_low and c_low.replace(" ", "") == t_low:
             return -0.75, 0.45
+
+        # Space inserted/dropped, possibly with one more slip ("ofhte" -> "of the", "to gethr" -> "together")
+        if (" " in c_low) != (" " in t_low):
+            d = weighted_damerau_levenshtein(t_low.replace(" ", ""), c_low.replace(" ", ""))
+            return -0.75 - 2.85 * d, 0.45 + d
 
         # Handle missing apostrophe like "dont" -> "don't", "iv" -> "I've"
         if c_low.replace("'", "") == t_low or (t_low in APOSTROPHE_FIXES and APOSTROPHE_FIXES[t_low].lower() == c_low):
@@ -633,15 +670,10 @@ class CandidateGenerator:
                 for match_word, _score, _idx in fuzzy_hits:
                     cand_sources.setdefault(match_word, "fuzzy_d3")
 
-        # 6. Space-split check for unknown concatenated words (e.g. "ofthe" -> "of the")
-        if not is_known and len(low) >= 5:
-            for split_i in range(2, len(low) - 1):
-                left_p, right_p = low[:split_i], low[split_i:]
-                if (
-                    self.word_freq.get(left_p, 0) >= 2_000_000
-                    and self.word_freq.get(right_p, 0) >= 2_000_000
-                ):
-                    cand_sources.setdefault(f"{left_p} {right_p}", "split")
+        # 6. Generalized space-split check for unknown concatenated words ("ofthe" -> "of the", "ofhte" -> "of the")
+        if not is_known and len(low) >= 4:
+            for phrase in self._generalized_splits(low):
+                cand_sources.setdefault(phrase, "split")
 
         # Score all candidates with the noisy-channel + frequency prior
         candidates: List[Candidate] = []
@@ -670,3 +702,90 @@ class CandidateGenerator:
         others.sort(key=lambda c: c.channel_logp + 0.35 * c.freq_logp, reverse=True)
         selected = orig + others[: max(1, max_candidates - 1)]
         return is_known, selected
+
+    # ------------------------------------------------------------------
+    # Generalized split & adjacent-token merge candidates
+    # ------------------------------------------------------------------
+    MIN_PART_FREQ = 250_000
+
+    def _generalized_splits(self, low: str, limit: int = 4) -> List[str]:
+        """Best two-word readings of an unknown run-on token, exact or with one slip on one side."""
+        wf, bf, floor = self.word_freq, self.bigram_freq, self.MIN_PART_FREQ
+        scored: Dict[str, float] = {}
+
+        def consider(a: str, b: str, penalty: float) -> None:
+            phrase = f"{a} {b}"
+            bg = bf.get(phrase)
+            if bg is None:
+                # Without bigram evidence only accept two ordinary words, never "th", "al", "ing" fragments
+                shortest, rarest = min(len(a), len(b)), min(wf.get(a, 0), wf.get(b, 0))
+                if penalty or shortest < 3 or (rarest < 2_000_000 and shortest < 4):
+                    return
+                sc = self._freq_logp(phrase)
+            else:
+                sc = math.log(bg / self.total_freq)
+            sc -= penalty
+            if sc > scored.get(phrase, -1e9):
+                scored[phrase] = sc
+
+        for i in range(1, len(low)):
+            a, b = low[:i], low[i:]
+            if (len(a) == 1 and a not in "ai") or len(b) < 2:
+                continue
+            if wf.get(a, 0) >= floor and wf.get(b, 0) >= floor:
+                consider(a, b, 0.0)
+        if not scored and len(low) >= 5:
+            for i in range(2, len(low) - 1):
+                a, b = low[:i], low[i:]
+                if wf.get(a, 0) >= floor:
+                    for s in self.symspell.lookup(b, Verbosity.CLOSEST, max_edit_distance=1)[:4]:
+                        consider(a, s.term, 3.0)
+                if wf.get(b, 0) >= floor:
+                    for s in self.symspell.lookup(a, Verbosity.CLOSEST, max_edit_distance=1)[:4]:
+                        consider(s.term, b, 3.0)
+        return sorted(scored, key=scored.__getitem__, reverse=True)[:limit]
+
+    def make_candidate(self, typed: str, cand: str, is_known: bool, source: str) -> Candidate:
+        low, cw = typed.lower(), cand.lower()
+        p_match = bool(
+            " " not in cw
+            and " " not in low
+            and self._phonetic(low)
+            and self._phonetic(low) == self._phonetic(cw)
+        )
+        p_cnt = self.personal_confusions.get(low, {}).get(cw, 0)
+        ch_logp, w_dist = self._channel_logp(low, cw, is_known, p_match, p_cnt)
+        return Candidate(cw, ch_logp, self._freq_logp(cw), w_dist, p_match, cw == low, source)
+
+    def merge_candidates(self, a: str, b: str) -> Optional[Tuple[bool, List[Candidate]]]:
+        """Candidates for typed pair "a b" having been one word; None when no merge is plausible.
+
+        When one side is a non-word, its ordinary single-word repairs compete with the merge, so
+        "the bokk" stays a job for word correction while "to gether" merges.
+        """
+        a, b = a.lower(), b.lower()
+        joined = a + b
+        if len(joined) < 4 or not (a.isalpha() and b.isalpha()):
+            return None
+        ka, kb = self.is_known_word(a) or a in ("a", "i"), self.is_known_word(b) or b in ("a", "i")
+        both_known = ka and kb
+        merged: List[str] = []
+        if self.word_freq.get(joined, 0) >= self.MIN_PART_FREQ:
+            merged.append(joined)
+        elif not both_known and len(joined) >= 6:
+            merged = [
+                s.term
+                for s in self.symspell.lookup(joined, Verbosity.CLOSEST, max_edit_distance=1)
+                if s.count >= self.MIN_PART_FREQ
+            ][:3]
+        if not merged:
+            return None
+        phrase = f"{a} {b}"
+        cands = [self.make_candidate(phrase, phrase, both_known, "original")]
+        cands += [self.make_candidate(phrase, w, both_known, "merge") for w in merged]
+        if not both_known:
+            alts_a = [a] if ka else [c.word for c in self.generate(a, 4)[1] if not c.is_original and " " not in c.word][:3]
+            alts_b = [b] if kb else [c.word for c in self.generate(b, 4)[1] if not c.is_original and " " not in c.word][:3]
+            pairs = [f"{x} {y}" for x in alts_a for y in alts_b][:4]
+            cands += [self.make_candidate(phrase, p, both_known, "merge_rival") for p in pairs if p != phrase]
+        return both_known, cands

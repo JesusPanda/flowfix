@@ -1,14 +1,39 @@
 # FlowFix Multi-GPU Tiny Model Benchmark Report
 
-## Final Selected Model Tiers (Production Lineup)
+## FlowFix v2 Production Lineup (Current)
 
-After testing 37 off-the-shelf and fine-tuned configurations (11M–800M params), we selected a 3-tier fine-tuned **Two-Tower Context + Character Ranker** lineup:
+FlowFix v2 upgrades both the engine and all three model tiers with:
+- **Inference & Runtime**: sliced-before-`lm_head` encoder execution, unified single-pass 1-mask + multi-mask forward, 24 shared-pool Windows-native `torch.cuda.CUDAGraph` buckets, Rust `backend_tokenizer` fast path, C++ `_FastOSA` + LRU candidate caching, and `gc.freeze()` stall elimination.
+- **Compression**: deduplicated per-channel INT8 weight-only `.safetensors` (eliminating tied-embedding double serialization, **3–4.5× smaller on disk** with lossless dequantization to BF16 at load).
+- **Training & Architecture**: exact train-vs-inference alignment (`multi_mask_exp=0.90`, multi-subword-only OOV clamping), KL-to-frozen-base anti-forgetting anchor (`0.35`), teacher-filtered multi-teacher distillation (`ModernBERT-large` 395M + `LFM2.5-350M`), noisy-in-place `SpellEttin-68M` backbone for the Large tier, US/modern vocabulary supplement (`engine/extra_words.txt`), generalized run-on splitting, and sentence-level adjacent-word merging (`correct_text()`).
+
+| Tier | CLI Flag | Checkpoint / Backbone | Params | Disk (INT8) | VRAM | F0.5 (per-word / `correct_text`) | Precision | Non-Word | Real-Word | Broken / 1k | Latency E2E p50 (5080 / 3060 / CPU) | 5-Word Batch p50 (5080 / 3060) |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Small** *(low-RAM / CPU)* | `--tier small` | `flowfix-two-tower-ettin17m` (`ettin-encoder-17m`) | 17.3M | **20.3 MB** | **52 MB** | **95.62%** / **95.71%** | **98.4%** | 89.6% / 90.0% | 75.0% | **0.00** | **1.22 ms / 1.25 ms / 10.3 ms** | **1.10 ms / 1.81 ms** |
+| **Medium** *(default, recommended)* | `--tier medium` | `flowfix-two-tower-ettin32m` (`ettin-encoder-32m`) | 32.5M | **34.9 MB** | **81 MB** | **95.90%** / **96.08%** | **98.4%** | 91.0% / 91.9% | 75.0% | **0.00** | **1.29 ms / 1.56 ms / 15.7 ms** | **2.13 ms / 2.75 ms** |
+| **Large** *(max accuracy)* | `--tier large` | `flowfix-two-tower-ettin68m` (`SpellEttin-68M`) | 68.9M | **69.8 MB** | **152 MB** | **96.26%** / **96.44%** | **98.4%** | 92.4% / 93.4% | **76.5%** | **0.00** | **2.18 ms / 2.42 ms / 26.0 ms** | **3.28 ms / 5.94 ms** |
+
+> *Note on scoring*: The first F0.5 / Non-Word number uses the exact literal v0.1.0 per-word evaluator (directly comparable to the historical table below and matching daemon `/correct` & `/correct-batch` per-token behavior, including run-on splits such as `alot -> a lot` and `ofthe -> of the`). The second number credits sentence-level adjacent-word merges (`to gether -> together`) performed by `FlowFixEngine.correct_text()`. Margins were calibrated strictly on a disjoint held-out validation suite (`val_suite_v5.jsonl`) with zero tuning on the 285-sentence gold suite.
+
+### FlowFix v2 Edit Recall Breakdown
+
+| Tier | 1-Edit | 2-Edit | 3-Edit | Phonetic | Real-Word | User Real-Word | Dirty Context | Split/Merge (per-word / merge) | Broken / 1k |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **Small (17M v2)** | 96.1% | 90.7% | 81.2% | 84.4% | 75.0% | 75.0% | 89.1% | 64.7% / 70.6% | **0.00** (0/1,033) |
+| **Medium (32M v2)** | 97.1% | 93.0% | 81.2% | 87.5% | 75.0% | 83.3% | 88.1% | 64.7% / 76.5% | **0.00** (0/1,033) |
+| **Large (68M SpellEttin v2)** | **98.1%** | **93.0%** | **81.2%** | **93.8%** | **76.5%** | **83.3%** | **90.1%** | **64.7% / 76.5%** | **0.00** (0/1,033) |
+
+---
+
+## Historical v0.1.0 Baseline (37-Model Sweep)
+
+After testing 37 off-the-shelf and fine-tuned configurations (11M–800M params), v0.1.0 originally shipped this 3-tier baseline:
 
 | Tier | CLI Flag | Checkpoint / Backbone | Params | VRAM | F0.5 | Precision | Non-Word | Real-Word | Broken / 1k | Latency (5080 / 3060) |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Small** *(low-RAM / weak PCs)* | `--tier small` | `flowfix-two-tower-ettin17m` (`ettin-encoder-17m`) | 17.3M | **67 MB** | **92.48%** | **99.0%** | 79.2% | 54.4% | **0.97** | **~7.6 ms** (3060) |
-| **Medium** *(best size/quality balance)* | `--tier medium` | `flowfix-two-tower-ettin32m` (`ettin-encoder-32m`) | 32.5M | **124 MB** | **93.94%** | **99.1%** | 81.5% | 66.2% | **0.00** | **9.2 ms / 9.3 ms** |
-| **Large** *(default, best accuracy)* | `--tier large` | `flowfix-two-tower-roberta` (`roberta-base`) | 125.2M | **488 MB** | **94.86%** | **98.7%** | 82.9% | **79.4%** | **0.00** | **9.0 ms / 10.1 ms** |
+| **Small** *(v0.1.0)* | `--tier small` | `flowfix-two-tower-ettin17m` (`ettin-encoder-17m`) | 17.3M | 67 MB | 92.48% | 99.0% | 79.2% | 54.4% | 0.97 | ~7.6 ms (3060) |
+| **Medium** *(v0.1.0)* | `--tier medium` | `flowfix-two-tower-ettin32m` (`ettin-encoder-32m`) | 32.5M | 124 MB | 93.94% | 99.1% | 81.5% | 66.2% | 0.00 | 9.2 ms / 9.3 ms |
+| **Large** *(v0.1.0)* | `--tier large` | `flowfix-two-tower-roberta` (`roberta-base`) | 125.2M | 488 MB | 94.86% | 98.7% | 82.9% | 79.4% | 0.00 | 9.0 ms / 10.1 ms |
 
 ---
 

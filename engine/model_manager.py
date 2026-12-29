@@ -14,7 +14,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_RELEASE_REPO = os.environ.get("FLOWFIX_RELEASE_REPO", "JesusPanda/flowfix")
-DEFAULT_RELEASE_TAG = os.environ.get("FLOWFIX_RELEASE_TAG", "models-v1")
+DEFAULT_RELEASE_TAG = os.environ.get("FLOWFIX_RELEASE_TAG", "models-v2")
 
 
 @dataclass(frozen=True)
@@ -38,9 +38,9 @@ TIER_SPECS: Dict[str, TierSpec] = {
         hf_backbone="jhu-clsp/ettin-encoder-17m",
         asset_name="flowfix-model-small.zip",
         params_m=17.3,
-        disk_mb=58,
-        vram_mb=58,
-        description="Fastest & lightest (~7.6 ms); ideal for low-RAM or older PCs.",
+        disk_mb=20,
+        vram_mb=52,
+        description="Fastest & lightest (~1.2 ms GPU / 10 ms CPU, 0.00 broken/1k); ideal for low-RAM PCs.",
     ),
     "medium": TierSpec(
         id="medium",
@@ -49,32 +49,37 @@ TIER_SPECS: Dict[str, TierSpec] = {
         hf_backbone="jhu-clsp/ettin-encoder-32m",
         asset_name="flowfix-model-medium.zip",
         params_m=32.5,
-        disk_mb=99,
-        vram_mb=99,
-        description="Default balance: 0.00 broken words/1k, ~9.2 ms, tiny footprint.",
+        disk_mb=35,
+        vram_mb=81,
+        description="Default balance: 96.1% F0.5, 0.00 broken/1k, ~1.3 ms GPU / 16 ms CPU.",
     ),
     "large": TierSpec(
         id="large",
-        label="Large (125M — Max Accuracy)",
-        checkpoint_dir="checkpoints/flowfix-two-tower-roberta",
-        hf_backbone="FacebookAI/roberta-base",
+        label="Large (68M SpellEttin — Max Accuracy)",
+        checkpoint_dir="checkpoints/flowfix-two-tower-ettin68m",
+        hf_backbone="jhu-clsp/ettin-encoder-68m",
         asset_name="flowfix-model-large.zip",
-        params_m=125.2,
-        disk_mb=313,
-        vram_mb=313,
-        description="Best real-word accuracy (79.4%), 0.00 broken words/1k, ~9.0 ms.",
+        params_m=68.9,
+        disk_mb=70,
+        vram_mb=152,
+        description="Best accuracy: 96.4% F0.5, 0.00 broken/1k, 93.8% phonetic (~2.2 ms GPU / 26 ms CPU).",
     ),
 }
 
 TIER_ORDER = ("small", "medium", "large")
+WEIGHT_FILENAMES = ("two_tower_weights.safetensors", "two_tower_weights.pt")
 
 
 def checkpoint_path(tier: str, root: Path = ROOT) -> Path:
     return root / TIER_SPECS[tier].checkpoint_dir
 
 
+def has_checkpoint_weights(ckpt_dir: Path) -> bool:
+    return any((ckpt_dir / name).exists() for name in WEIGHT_FILENAMES)
+
+
 def is_checkpoint_installed(tier: str, root: Path = ROOT) -> bool:
-    return (checkpoint_path(tier, root) / "two_tower_weights.pt").exists()
+    return has_checkpoint_weights(checkpoint_path(tier, root))
 
 
 def hf_cache_dir_for(repo_id: str) -> Path:
@@ -89,7 +94,7 @@ def resolve_tier_runtime(tier: str, root: Path = ROOT) -> Tuple[str, str]:
     """Return (model_path_or_repo, architecture) for the requested tier."""
     spec = TIER_SPECS[tier]
     ckpt = checkpoint_path(tier, root)
-    if (ckpt / "two_tower_weights.pt").exists():
+    if has_checkpoint_weights(ckpt):
         return str(ckpt), "two_tower"
     return spec.hf_backbone, "mlm"
 
@@ -110,8 +115,8 @@ def _extract_checkpoint_zip(zip_path: Path, dst_dir: Path) -> bool:
                 raise ValueError(f"Unsafe path in zip: {info.filename}")
         zf.extractall(dst_dir)
     # If zip contained a single nested folder, hoist its files up
-    if not (dst_dir / "two_tower_weights.pt").exists():
-        nested = list(dst_dir.rglob("two_tower_weights.pt"))
+    if not has_checkpoint_weights(dst_dir):
+        nested = [p for name in WEIGHT_FILENAMES for p in dst_dir.rglob(name)]
         if nested:
             src_parent = nested[0].parent
             for item in src_parent.iterdir():
@@ -122,7 +127,7 @@ def _extract_checkpoint_zip(zip_path: Path, dst_dir: Path) -> bool:
                     else:
                         target.unlink()
                 shutil.move(str(item), str(target))
-    return (dst_dir / "two_tower_weights.pt").exists()
+    return has_checkpoint_weights(dst_dir) and (dst_dir / "ranker_config.json").exists()
 
 
 def download_tier_if_needed(
@@ -141,7 +146,7 @@ def download_tier_if_needed(
     """
     spec = TIER_SPECS[tier]
     dst_dir = checkpoint_path(tier, root)
-    if not force_redownload and (dst_dir / "two_tower_weights.pt").exists():
+    if not force_redownload and has_checkpoint_weights(dst_dir):
         return str(dst_dir), "two_tower"
 
     tag = release_tag or DEFAULT_RELEASE_TAG
@@ -195,10 +200,26 @@ def download_tier_if_needed(
         if downloaded:
             if on_progress:
                 on_progress(f"Extracting {spec.label}...")
-            if force_redownload and dst_dir.exists():
-                shutil.rmtree(dst_dir, ignore_errors=True)
-            if _extract_checkpoint_zip(zip_file, dst_dir):
-                return str(dst_dir), "two_tower"
+            staged_dir = tmp_dir / "staged"
+            if _extract_checkpoint_zip(zip_file, staged_dir):
+                dst_dir.parent.mkdir(parents=True, exist_ok=True)
+                backup_dir: Optional[Path] = None
+                try:
+                    if dst_dir.exists():
+                        backup_dir = dst_dir.parent / f".{dst_dir.name}.bak_{os.getpid()}"
+                        if backup_dir.exists():
+                            shutil.rmtree(backup_dir, ignore_errors=True)
+                        shutil.move(str(dst_dir), str(backup_dir))
+                    shutil.move(str(staged_dir), str(dst_dir))
+                    if backup_dir is not None and backup_dir.exists():
+                        shutil.rmtree(backup_dir, ignore_errors=True)
+                    return str(dst_dir), "two_tower"
+                except Exception:
+                    if backup_dir is not None and backup_dir.exists():
+                        if dst_dir.exists():
+                            shutil.rmtree(dst_dir, ignore_errors=True)
+                        shutil.move(str(backup_dir), str(dst_dir))
+                    raise
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
