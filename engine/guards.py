@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Iterable, Set
+from typing import Container, Set
 
 # Common casual English, internet slang, contractions, and dev abbreviations that
 # language models frequently try to "over-correct" into formal words.
@@ -212,9 +212,9 @@ def should_protect_word(
     word: str,
     text_before: str = "",
     text_after: str = "",
-    known_dict: Set[str] | None = None,
-    vault_terms: Set[str] | None = None,
-    personal_allowlist: Set[str] | None = None,
+    known_dict: Container[str] | None = None,
+    vault_terms: Container[str] | None = None,
+    personal_allowlist: Container[str] | None = None,
     protect_proper_names: bool = True,
 ) -> tuple[bool, str]:
     """Return (is_protected, reason) if a token must NOT be auto-corrected."""

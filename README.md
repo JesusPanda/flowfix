@@ -28,6 +28,7 @@ You don't need to keep all three models on disk. Switch tiers anytime from **Obs
 - `obsidian-plugin/` — CodeMirror 6 Obsidian plugin (`flowfix`, TypeScript + esbuild, 175 tests)
 - `chrome-extension/` — Manifest V3 Chrome extension (`dist/` ready to load unpacked)
 - `scripts/start-daemon.ps1` — PowerShell launcher with `-Tier small|medium|large`
+- `tests/test_engine.py` — Model-independent engine tests (run these when trying a new model architecture)
 - `tests/test_daemon_protocol.py` — Daemon protocol & security middleware integration tests
 - `docs/`
   - [Benchmark Report](docs/benchmark-report.md) — Full 37-model RTX 5080 & RTX 3060 benchmark results
@@ -62,6 +63,9 @@ Every push to `master` runs [`.github/workflows/build-and-release.yml`](.github/
 ### 3. Tests
 
 ```powershell
+# Engine tests: candidates, window logic, generic masked-LM runner (no checkpoint needed)
+.venv\Scripts\python.exe tests\test_engine.py
+
 # Daemon protocol + security middleware tests
 .venv\Scripts\python.exe tests\test_daemon_protocol.py --arch two_tower --model checkpoints\flowfix-two-tower-roberta --device cuda:0
 

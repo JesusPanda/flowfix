@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import math
-from collections import defaultdict
+import re
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 from importlib import resources
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 import jellyfish
 from rapidfuzz import fuzz, process
+from rapidfuzz.distance import OSA
 from symspellpy import SymSpell, Verbosity
+from symspellpy.abstract_distance_comparer import AbstractDistanceComparer
+from symspellpy.editdistance import DistanceAlgorithm, EditDistance
 
 # Physical QWERTY 2D key coordinates (row, col with slight stagger)
 QWERTY_COORDS: Dict[str, Tuple[float, float]] = {
@@ -233,6 +237,21 @@ def qwerty_sub_cost(a: str, b: str) -> float:
     return 1.08
 
 
+# Every letter pair, precomputed. Pairs outside a-z cost a flat 1.0.
+_SUB_COST: Dict[str, Dict[str, float]] = {
+    a: {b: qwerty_sub_cost(a, b) for b in QWERTY_COORDS} for a in QWERTY_COORDS
+}
+_NO_SUB_COST: Dict[str, float] = {}
+
+
+def _indel_costs(s: str) -> List[float]:
+    """Cost of deleting/inserting each character: a repeat of its left neighbour is cheap.
+
+    'flaggs' -> 'flags' (accidental double press) and 'basicaly' -> 'basically' (dropped double letter).
+    """
+    return [0.38 if i and s[i] == s[i - 1] else 0.90 for i in range(len(s))]
+
+
 def weighted_damerau_levenshtein(typed: str, cand: str) -> float:
     """QWERTY-weighted Damerau-Levenshtein distance with cheap doubled/dropped repeats."""
     s1 = typed.lower()
@@ -244,30 +263,42 @@ def weighted_damerau_levenshtein(typed: str, cand: str) -> float:
     if abs(n - m) > 4:
         return float(abs(n - m) + 2)
 
-    dp = [[0.0] * (m + 1) for _ in range(n + 1)]
-    for i in range(1, n + 1):
-        # Deleting a repeated character (accidental double press like 'flaggs' -> 'flags') is cheap
-        cost = 0.38 if (i >= 2 and s1[i - 1] == s1[i - 2]) else 0.90
-        dp[i][0] = dp[i - 1][0] + cost
-    for j in range(1, m + 1):
-        # Inserting a repeated character (dropped double letter like 'basicaly' -> 'basically') is cheap
-        cost = 0.38 if (j >= 2 and s2[j - 1] == s2[j - 2]) else 0.90
-        dp[0][j] = dp[0][j - 1] + cost
+    del_costs = _indel_costs(s1)
+    ins_costs = _indel_costs(s2)
+    row = [0.0]
+    for cost in ins_costs:
+        row.append(row[-1] + cost)
+    before_previous: List[float] = []
+    previous = row
 
-    for i in range(1, n + 1):
-        c1 = s1[i - 1]
-        for j in range(1, m + 1):
-            c2 = s2[j - 1]
-            sub = dp[i - 1][j - 1] + qwerty_sub_cost(c1, c2)
-            del_cost = 0.38 if (i >= 2 and s1[i - 1] == s1[i - 2]) else 0.90
-            ins_cost = 0.38 if (j >= 2 and s2[j - 1] == s2[j - 2]) else 0.90
-            best = min(sub, dp[i - 1][j] + del_cost, dp[i][j - 1] + ins_cost)
+    for i in range(n):
+        c1 = s1[i]
+        del_cost = del_costs[i]
+        subs = _SUB_COST.get(c1, _NO_SUB_COST)
+        c1_before = s1[i - 1] if i else ""
+        c2_before = ""
+        left = previous[0] + del_cost
+        row = [left]
+        for j in range(m):
+            c2 = s2[j]
+            best = previous[j] if c1 == c2 else previous[j] + subs.get(c2, 1.0)
+            cost = previous[j + 1] + del_cost
+            if cost < best:
+                best = cost
+            cost = left + ins_costs[j]
+            if cost < best:
+                best = cost
             # Adjacent transposition ('reasehrh', 'actaul', 'writtne')
-            if i >= 2 and j >= 2 and c1 == s2[j - 2] and s1[i - 2] == c2:
-                best = min(best, dp[i - 2][j - 2] + 0.52)
-            dp[i][j] = best
+            if c1 == c2_before and c1_before == c2:
+                cost = before_previous[j - 1] + 0.52
+                if cost < best:
+                    best = cost
+            row.append(best)
+            left = best
+            c2_before = c2
+        before_previous, previous = previous, row
 
-    return dp[n][m]
+    return previous[m]
 
 
 def phonetic_key(word: str) -> str:
@@ -276,6 +307,19 @@ def phonetic_key(word: str) -> str:
         return jellyfish.metaphone(word)
     except Exception:
         return ""
+
+
+class _FastOSA(AbstractDistanceComparer):
+    """The distance SymSpell uses by default, computed by rapidfuzz in C++ instead of in Python."""
+
+    def distance(self, string_1: str, string_2: str, max_distance: int) -> int:
+        dist = OSA.distance(string_1, string_2, score_cutoff=max_distance)
+        return dist if dist <= max_distance else -1
+
+
+# Words are typed again and again, so remember what was generated for the most recent ones.
+_CACHE_SIZE = 4096
+_POOL_CACHE_SIZE = 256
 
 
 @dataclass
@@ -293,7 +337,11 @@ class CandidateGenerator:
     """Sub-millisecond multi-source candidate generator & noisy-channel scorer."""
 
     def __init__(self, max_symspell_dist: int = 2) -> None:
-        self.symspell = SymSpell(max_dictionary_edit_distance=max_symspell_dist, prefix_length=7)
+        self.symspell = SymSpell(
+            max_dictionary_edit_distance=max_symspell_dist,
+            prefix_length=7,
+            distance_comparer=EditDistance(DistanceAlgorithm.USER_PROVIDED, _FastOSA()),
+        )
         dict_path = str(resources.files("symspellpy").joinpath("frequency_dictionary_en_82_765.txt"))
         self.symspell.load_dictionary(dict_path, term_index=0, count_index=1)
 
@@ -313,10 +361,16 @@ class CandidateGenerator:
 
         # Phonetic index (Metaphone -> top words)
         self.phonetic_index: Dict[str, List[str]] = defaultdict(list)
-        for w in self.top_vocab:
-            pk = phonetic_key(w)
+        self._phonetic_keys: Dict[str, str] = {}
+        # Frequency ranks by (first letter, length), so the fuzzy fallback never scans the whole vocabulary
+        self._rank_buckets: Dict[Tuple[str, int], List[int]] = defaultdict(list)
+        for rank, w in enumerate(self.top_vocab):
+            pk = self._phonetic_keys[w] = phonetic_key(w)
             if pk and len(self.phonetic_index[pk]) < 12:
                 self.phonetic_index[pk].append(w)
+            self._rank_buckets[w[0], len(w)].append(rank)
+        self._pool_cache: OrderedDict[Tuple[str, str, int], List[str]] = OrderedDict()
+        self._generate_cache: OrderedDict[Tuple[str, int, bool], Tuple[bool, List[Candidate]]] = OrderedDict()
 
         # Real-word confusion lookup
         self.confusion_map: Dict[str, Set[str]] = defaultdict(set)
@@ -346,8 +400,6 @@ class CandidateGenerator:
         are NEVER protected from titles/aliases/tags so a note named 'World' won't break
         real-word correction. Only `custom_always_protect` protects any word unconditionally.
         """
-        import re as _re
-
         def _extract_tokens(items: Iterable[str]) -> Set[str]:
             out: Set[str] = set()
             for raw in items:
@@ -355,13 +407,14 @@ class CandidateGenerator:
                 if not s or len(s) < 2:
                     continue
                 out.add(s)
-                for part in _re.split(r"[\s/_|:]+", s):
+                for part in re.split(r"[\s/_|:]+", s):
                     part = part.strip(".,;:!?\"'()[]{}")
                     if len(part) >= 2:
                         out.add(part)
             return out
 
         extracted = _extract_tokens(terms)
+        self._generate_cache.clear()  # Vault terms count as known words
         self.vault_terms = extracted if protect_non_words else set()
         self.vault_lower_map = {t.lower(): t for t in extracted}
         # Only non-dictionary vault tokens should be protected from spell-checking
@@ -380,6 +433,28 @@ class CandidateGenerator:
         # Only learn targets that are real words or capitalized names, never partial-backspace typos.
         if t and c and t != c.lower() and (self.is_known_word(c) or c[0].isupper()):
             self.personal_confusions[t][c] = self.personal_confusions[t].get(c, 0.0) + weight
+
+    def _phonetic(self, word: str) -> str:
+        key = self._phonetic_keys.get(word)
+        return phonetic_key(word) if key is None else key
+
+    def _fuzzy_pool(self, low: str) -> List[str]:
+        """Top-vocabulary words of similar length that start with either of the first two letters, by frequency."""
+        first, second = sorted(low[:2])
+        key = (first, second, len(low))
+        pool = self._pool_cache.get(key)
+        if pool is None:
+            ranks: List[int] = []
+            for ch in {first, second}:
+                for length in range(max(3, len(low) - 2), len(low) + 3):
+                    ranks += self._rank_buckets.get((ch, length), ())
+            ranks.sort()
+            pool = self._pool_cache[key] = [self.top_vocab[r] for r in ranks]
+            if len(self._pool_cache) > _POOL_CACHE_SIZE:
+                self._pool_cache.popitem(last=False)
+        else:
+            self._pool_cache.move_to_end(key)
+        return pool
 
     def _in_dict(self, low: str) -> bool:
         return (low in self.known_words and self.word_freq.get(low, 0) >= 3_000) or low in self.confusion_map
@@ -429,6 +504,7 @@ class CandidateGenerator:
         is_known: bool,
         phonetic_match: bool,
         personal_count: int = 0,
+        distance: Optional[float] = None,
     ) -> Tuple[float, float]:
         """Compute log P_typo(typed | cand) and weighted edit distance."""
         t_low = typed.lower()
@@ -445,7 +521,7 @@ class CandidateGenerator:
         if c_low.replace("'", "") == t_low or (t_low in APOSTROPHE_FIXES and APOSTROPHE_FIXES[t_low].lower() == c_low):
             return -0.65, 0.35
 
-        w_dist = weighted_damerau_levenshtein(t_low, c_low)
+        w_dist = weighted_damerau_levenshtein(t_low, c_low) if distance is None else distance
         # Exact phonetic matches (e.g. 'kash'->'cache', 'enuff'->'enough', 'eksport'->'export')
         # should not be crushed by raw character distance; let the context LM decide!
         eff_dist = min(w_dist, 1.25) if (phonetic_match and not is_known) else w_dist
@@ -473,9 +549,29 @@ class CandidateGenerator:
         max_candidates: int = 20,
         include_real_word_neighbors: bool = True,
     ) -> Tuple[bool, List[Candidate]]:
-        """Generate ranked candidates (always including `typed` itself)."""
+        """Generate ranked candidates (always including `typed` itself). Treat the candidates as read-only."""
         low = typed.lower()
-        is_known = self.is_known_word(typed)
+        # What the user taught us changes over time and is rare, so those words are never cached.
+        if self.personal_confusions.get(low):
+            return self._generate(low, max_candidates, include_real_word_neighbors)
+        key = (low, max_candidates, include_real_word_neighbors)
+        cached = self._generate_cache.get(key)
+        if cached is None:
+            cached = self._generate_cache[key] = self._generate(*key)
+            if len(self._generate_cache) > _CACHE_SIZE:
+                self._generate_cache.popitem(last=False)
+        else:
+            self._generate_cache.move_to_end(key)
+        is_known, candidates = cached
+        return is_known, list(candidates)
+
+    def _generate(
+        self,
+        low: str,
+        max_candidates: int,
+        include_real_word_neighbors: bool,
+    ) -> Tuple[bool, List[Candidate]]:
+        is_known = self.is_known_word(low)
         cand_sources: Dict[str, str] = {low: "original"}
 
         # 0. Personal backspace confusions
@@ -507,7 +603,7 @@ class CandidateGenerator:
                     cand_sources.setdefault(s.term, "symspell_d1")
 
         # 4. Phonetic candidates (crucial for 'kash' -> 'cache', 'invisioning' -> 'envisioning')
-        pk = phonetic_key(low)
+        pk = self._phonetic(low)
         if pk and (not is_known or len(low) >= 3):
             for pw in self.phonetic_index.get(pk, [])[:8]:
                 if abs(len(pw) - len(low)) <= 3:
@@ -515,20 +611,18 @@ class CandidateGenerator:
 
         # 5. Fast 3-edit fuzzy fallback for mangled non-words (e.g. 'reasehrh' -> 'research',
         # 'comontines' -> 'components') ONLY when SymSpell d<=2 didn't already find a strong d<=1 match!
+        distances: Dict[str, float] = {}
         if not is_known and len(low) >= 5:
-            has_close_d1 = any(
-                weighted_damerau_levenshtein(low, cw) <= 0.85
-                for cw in cand_sources
-                if cw != low
-            )
+            has_close_d1 = False
+            for cw in cand_sources:
+                if cw != low:
+                    dist = distances[cw] = weighted_damerau_levenshtein(low, cw)
+                    if dist <= 0.85:
+                        has_close_d1 = True
+                        break
             if not has_close_d1:
-                lo_len, hi_len = max(3, len(low) - 2), len(low) + 2
-                first_ch = low[0]
-                # Fast pre-filter: share first char or length window across top 55k vocab (catches inflected words like 'compromising')
-                pool = [
-                    w for w in self.top_vocab
-                    if lo_len <= len(w) <= hi_len and (w[0] == first_ch or low[1] == w[0] or w[0] in low[:2])
-                ]
+                # Fast pre-filter: similar length and first letter in the top 55k vocab (catches inflected words like 'compromising')
+                pool = self._fuzzy_pool(low)
                 fuzzy_hits = process.extract(
                     low,
                     pool,
@@ -553,10 +647,10 @@ class CandidateGenerator:
         candidates: List[Candidate] = []
         for cw, src in cand_sources.items():
             is_orig = cw == low
-            c_pk = phonetic_key(cw) if " " not in cw else ""
+            c_pk = self._phonetic(cw) if " " not in cw else ""
             p_match = bool(pk and c_pk and pk == c_pk)
             p_cnt = self.personal_confusions.get(low, {}).get(cw, 0)
-            ch_logp, w_dist = self._channel_logp(low, cw, is_known, p_match, p_cnt)
+            ch_logp, w_dist = self._channel_logp(low, cw, is_known, p_match, p_cnt, distances.get(cw))
             f_logp = self._freq_logp(cw)
             candidates.append(
                 Candidate(

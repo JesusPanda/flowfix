@@ -6,11 +6,11 @@ import math
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Collection, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 from engine.candidates import Candidate, CandidateGenerator
 from engine.guards import preserve_casing, should_protect_word
-from engine.scorers import BaseContextScorer
+from engine.scorers import BaseContextScorer, ScoreRequest
 
 # Matches word-like spans (including Unicode accented letters like Björn/Chloé) along with offsets
 TOKEN_RE = re.compile(r"[A-Za-z\u00C0-\u024F0-9]+(?:['\u2019-][A-Za-z\u00C0-\u024F0-9]+)*")
@@ -55,6 +55,25 @@ class WordDecision:
     candidates: List[Tuple[str, float]] = field(default_factory=list)
 
 
+@dataclass
+class _Pending:
+    """A word that only the context scorer can decide on."""
+
+    request: ScoreRequest
+    keystroke_ms: Optional[List[float]]
+    prepare_ms: float
+
+
+class _AnyOf:
+    """Membership in any of several sets, without copying them. A vault can have 20,000 terms."""
+
+    def __init__(self, *sets: Collection[str]) -> None:
+        self.sets = sets
+
+    def __contains__(self, word: str) -> bool:
+        return any(word in s for s in self.sets)
+
+
 class FlowFixEngine:
     """Real-time single-word, trailing-window, and sentence-level autocorrector."""
 
@@ -62,10 +81,12 @@ class FlowFixEngine:
         self,
         scorer: Optional[BaseContextScorer] = None,
         config: Optional[EngineConfig] = None,
+        candidates: Optional[CandidateGenerator] = None,
     ) -> None:
         self.scorer = scorer
         self.config = config or EngineConfig()
-        self.candidates = CandidateGenerator(max_symspell_dist=2)
+        # Independent of the model and slow to build, so a new engine can take over an existing one.
+        self.candidates = candidates or CandidateGenerator(max_symspell_dist=2)
         self.personal_allowlist: Set[str] = set()
         self.rejected_pairs: Set[Tuple[str, str]] = set()
 
@@ -116,25 +137,96 @@ class FlowFixEngine:
         keystroke_ms: Optional[List[float]] = None,
     ) -> WordDecision:
         """Decide whether to keep or replace `target_word` given surrounding context."""
+        step = self._prepare(text_before, target_word, text_after, mode, vault_terms, keystroke_ms)
+        if isinstance(step, WordDecision):
+            return step
+        t0 = time.perf_counter()
+        scores = self._score([step.request])[0]
+        return self._decide(step, scores, t0)
+
+    def correct_window(
+        self,
+        text_before: str,
+        words: Sequence[str],
+        gaps: Sequence[str],
+        text_after: str = "",
+        mode: str = "delayed",
+        vault_terms: Optional[Iterable[str]] = None,
+    ) -> List[WordDecision]:
+        """Judge consecutive words, where `gaps[i]` is the text between word i and the next one.
+
+        Non-words come first, then real words with those fixes already in their context. Within each round a word
+        sees the fixes made to the words before it.
+        """
+        current = list(words)
+        decisions: Dict[int, WordDecision] = {}
+
+        def prepare(i: int) -> Union[WordDecision, _Pending]:
+            before = text_before + "".join(current[j] + gaps[j] for j in range(i))
+            after = gaps[i] + "".join(current[j] + gaps[j] for j in range(i + 1, len(current))) + text_after
+            return self._prepare(before, words[i], after, mode, vault_terms, None)
+
+        def settle(i: int, decision: WordDecision) -> bool:
+            decisions[i] = decision
+            if decision.action == "replace":
+                current[i] = decision.replacement
+            return current[i] != words[i]
+
+        def judge(indices: List[int], together: bool) -> None:
+            while indices:
+                steps = [(i, prepare(i)) for i in (indices if together else indices[:1])]
+                pending = [s for _, s in steps if isinstance(s, _Pending)]
+                t0 = time.perf_counter()
+                scores = iter(self._score([p.request for p in pending]) if pending else ())
+                done = 0
+                for i, step in steps:
+                    done += 1
+                    decision = step if isinstance(step, WordDecision) else self._decide(step, next(scores), t0)
+                    # The words after a fix were judged in a context that no longer exists, so judge them again.
+                    if settle(i, decision):
+                        break
+                indices = indices[done:]
+
+        known = [self.candidates.is_known_word(w) for w in words]
+        # Most non-words get fixed, which would make judging the later ones along with them wasted work.
+        judge([i for i, k in enumerate(known) if not k], together=False)
+        # Real words are rarely replaced, so one model pass usually settles all of them.
+        judge([i for i, k in enumerate(known) if k], together=bool(self.scorer and self.scorer.supports_batching))
+        return [decisions[i] for i in range(len(words))]
+
+    def _score(self, requests: Sequence[ScoreRequest]) -> List[Dict[str, float]]:
+        if self.scorer is None:
+            return [{c.word: 0.0 for c in r.candidates} for r in requests]
+        return self.scorer.score_requests(requests)
+
+    def _prepare(
+        self,
+        text_before: str,
+        target_word: str,
+        text_after: str,
+        mode: str,
+        vault_terms: Optional[Iterable[str]],
+        keystroke_ms: Optional[List[float]],
+    ) -> Union[WordDecision, _Pending]:
+        """Everything that needs no model. Settles the word if that is enough."""
         t0 = time.perf_counter()
 
         # Combine synced non-word vault terms + per-request extra vault terms (additive, never replacing!)
-        protected_vault: Set[str] = set(self.candidates.vault_protected_non_words)
+        extra_vault: Set[str] = set()
         if vault_terms:
             for raw in vault_terms:
                 for part in re.split(r"[\s/_|:]+", (raw or "").strip()):
                     part = part.strip(".,;:!?\"'()[]{}")
                     if len(part) >= 2 and not self.candidates._in_dict(part.lower()):
-                        protected_vault.add(part)
-        combined_allowlist = self.personal_allowlist | self.candidates.custom_protected
+                        extra_vault.add(part)
 
         protected, guard_reason = should_protect_word(
             target_word,
             text_before=text_before,
             text_after=text_after,
             known_dict=self.candidates.known_words,
-            vault_terms=protected_vault,
-            personal_allowlist=combined_allowlist,
+            vault_terms=_AnyOf(self.candidates.vault_protected_non_words, extra_vault),
+            personal_allowlist=_AnyOf(self.personal_allowlist, self.candidates.custom_protected),
             protect_proper_names=self.config.protect_proper_names,
         )
         if protected:
@@ -202,26 +294,18 @@ class FlowFixEngine:
                     is_known_word=True,
                 )
 
-        # Score candidates with the neural context scorer (or frequency-only baseline if scorer is None)
-        cand_words = [c.word for c in cands]
-        is_joint = bool(getattr(self.scorer, "is_joint_ranker", False))
-        if self.scorer is not None and is_joint:
-            ctx_scores = self.scorer.score_rich_candidates(
-                text_before=text_before,
-                target_word=target_word,
-                text_after=text_after,
-                candidates=cands,
-                is_known=is_known,
-            )
-        elif self.scorer is not None:
-            ctx_scores = self.scorer.score_candidates(
-                text_before=text_before,
-                target_word=target_word,
-                text_after=text_after,
-                candidates=cand_words,
-            )
-        else:
-            ctx_scores = {c.word: 0.0 for c in cands}
+        request = ScoreRequest(text_before, target_word, text_after, cands, is_known)
+        return _Pending(request, keystroke_ms, (time.perf_counter() - t0) * 1000.0)
+
+    def _decide(self, pending: _Pending, ctx_scores: Dict[str, float], t0: float) -> WordDecision:
+        """Turn context scores into a decision. `t0` is when scoring began."""
+        target_word, cands, is_known = pending.request.target_word, pending.request.candidates, pending.request.is_known
+        keystroke_ms = pending.keystroke_ms
+        t_low = target_word.lower()
+        is_joint = self.scorer is not None and self.scorer.is_joint_ranker
+
+        def latency_ms() -> float:
+            return pending.prepare_ms + (time.perf_counter() - t0) * 1000.0
 
         # Optional keystroke-timing feature: very slow typing (>280ms avg per char) boosts keep prior
         timing_keep_bonus = 0.0
@@ -279,7 +363,7 @@ class FlowFixEngine:
                 replacement=target_word,
                 confidence=round(conf, 4),
                 reason="original_top_ranked",
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                latency_ms=latency_ms(),
                 is_known_word=is_known,
                 candidates=top_list,
             )
@@ -299,7 +383,7 @@ class FlowFixEngine:
                     replacement=target_word,
                     confidence=round(conf, 4),
                     reason="real_word_context_gap_too_small",
-                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    latency_ms=latency_ms(),
                     is_known_word=is_known,
                     candidates=top_list,
                 )
@@ -318,7 +402,7 @@ class FlowFixEngine:
                 replacement=rep,
                 confidence=round(conf, 4),
                 reason=f"{'real_word' if is_known else 'non_word'}:{best_cand.source}",
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                latency_ms=latency_ms(),
                 is_known_word=is_known,
                 candidates=top_list,
             )
@@ -329,7 +413,7 @@ class FlowFixEngine:
             replacement=target_word,
             confidence=round(conf, 4),
             reason="below_margin",
-            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            latency_ms=latency_ms(),
             is_known_word=is_known,
             candidates=top_list,
         )

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
 import secrets
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, List, Literal, Optional, Union
 
@@ -133,6 +135,23 @@ def load_saved_tier(state_file: Path, default: str = "medium") -> str:
     return default
 
 
+@contextmanager
+def _long_lived_objects():
+    """Keep the garbage collector away from everything created in here, which is meant to stay.
+
+    The dictionary alone is a million objects. Walking them takes about 200 ms, in the middle of someone's typing,
+    and happens over and over while they are being created.
+    """
+    gc.unfreeze()  # Whatever this replaces must become collectable again, or its GPU memory is never released.
+    gc.disable()
+    try:
+        yield
+    finally:
+        gc.enable()
+        gc.collect()
+        gc.freeze()
+
+
 class DaemonState:
     def __init__(
         self,
@@ -202,6 +221,7 @@ class DaemonState:
                 raise
         vram = round(scorer.vram_mb, 1) if self.device != "cpu" else None
         return scorer, vram
+
     def _make_config(self, arch: str) -> EngineConfig:
         cfg = EngineConfig()
         if arch == "two_tower":
@@ -212,6 +232,10 @@ class DaemonState:
         return cfg
 
     def _load_initial(self) -> None:
+        with _long_lived_objects():
+            self._load_initial_model()
+
+    def _load_initial_model(self) -> None:
         try:
             # If the selected tier checkpoint isn't downloaded yet and model_id wasn't explicitly custom,
             # attempt automatic download (falling back to HF backbone seamlessly).
@@ -263,20 +287,24 @@ class DaemonState:
 
             # Unload previous scorer under engine lock before loading new one to keep peak VRAM tiny
             old_engine = self.engine
+            gc.unfreeze()
             with self.lock:
                 self.status = "loading"
                 if old_engine is not None and old_engine.scorer is not None:
                     old_engine.scorer.unload()
                     old_engine.scorer = None
 
-            new_scorer, new_vram = self._build_and_warmup_scorer(new_model_id, new_arch)
-
-            new_eng = FlowFixEngine(scorer=new_scorer, config=self._make_config(new_arch))
+            with _long_lived_objects():
+                new_scorer, new_vram = self._build_and_warmup_scorer(new_model_id, new_arch)
+                new_eng = FlowFixEngine(
+                    scorer=new_scorer,
+                    config=self._make_config(new_arch),
+                    candidates=old_engine.candidates if old_engine is not None else None,
+                )
             # Preserve personal learning & vault vocab seamlessly across model swap
             if old_engine is not None:
                 new_eng.personal_allowlist = set(old_engine.personal_allowlist)
                 new_eng.rejected_pairs = set(old_engine.rejected_pairs)
-                new_eng.candidates.personal_confusions = old_engine.candidates.personal_confusions
             else:
                 self._restore_personal_state(new_eng)
 
@@ -533,61 +561,20 @@ def create_app(
         if state.engine is None or state.status != "ok":
             return 503, {"detail": "model loading"}
         t0 = time.perf_counter()
-        working_words = [w.word for w in req.words]
-        results_by_idx: Dict[int, dict] = {}
-
         with state.lock:
-            eng = state.engine
-            for i, bw in enumerate(req.words):
-                if eng.candidates.is_known_word(bw.word):
-                    continue
-                before = req.text_before + "".join(
-                    working_words[j] + req.words[j].gap_after for j in range(i)
-                )
-                after = bw.gap_after + "".join(
-                    working_words[j] + req.words[j].gap_after for j in range(i + 1, len(req.words))
-                ) + req.text_after
-                dec = eng.correct_word(
-                    text_before=before,
-                    target_word=bw.word,
-                    text_after=after,
-                    mode=req.mode,
-                    vault_terms=req.vault_terms,
-                )
-                if dec.action == "replace":
-                    working_words[i] = dec.replacement
-                d = _decision_to_dict(dec)
-                d["id"] = bw.id
-                results_by_idx[i] = d
-
-            for i, bw in enumerate(req.words):
-                if i in results_by_idx:
-                    continue
-                before = req.text_before + "".join(
-                    working_words[j] + req.words[j].gap_after for j in range(i)
-                )
-                after = bw.gap_after + "".join(
-                    working_words[j] + req.words[j].gap_after for j in range(i + 1, len(req.words))
-                ) + req.text_after
-                dec = eng.correct_word(
-                    text_before=before,
-                    target_word=bw.word,
-                    text_after=after,
-                    mode=req.mode,
-                    vault_terms=req.vault_terms,
-                )
-                if dec.action == "replace":
-                    working_words[i] = dec.replacement
-                d = _decision_to_dict(dec)
-                d["id"] = bw.id
-                results_by_idx[i] = d
-
+            decisions = state.engine.correct_window(
+                text_before=req.text_before,
+                words=[w.word for w in req.words],
+                gaps=[w.gap_after for w in req.words],
+                text_after=req.text_after,
+                mode=req.mode,
+                vault_terms=req.vault_terms,
+            )
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        ordered = [results_by_idx[i] for i in range(len(req.words))]
         return 200, {
             "doc_version": req.doc_version,
             "latency_ms": latency_ms,
-            "results": ordered,
+            "results": [{**_decision_to_dict(dec), "id": w.id} for w, dec in zip(req.words, decisions)],
         }
 
     def _handle_feedback(fb: Feedback) -> tuple[int, dict]:

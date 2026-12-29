@@ -5,15 +5,20 @@ from __future__ import annotations
 import json
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoConfig, AutoModelForMaskedLM, AutoTokenizer
 
+try:
+    from transformers.initialization import no_init_weights
+except ImportError:  # Other transformers versions: load the same weights, only slower
+    from contextlib import nullcontext as no_init_weights
+
 from engine.candidates import Candidate
-from engine.scorers import BaseContextScorer, free_gpu_memory, get_vram_mb
+from engine.scorers import BaseContextScorer, MaskedLMRunner, ScoreRequest, get_vram_mb
 
 # Printable ASCII character vocabulary (0=PAD, 1=UNK, 2..97=ASCII 32..127)
 CHAR_VOCAB_SIZE = 98
@@ -90,7 +95,10 @@ class TwoTowerRankerModel(nn.Module):
         if backbone_config is not None:
             # Self-contained offline instantiation: zero HuggingFace Hub access needed
             # because 100% of weights are loaded from two_tower_weights.pt immediately after!
-            self.backbone = AutoModelForMaskedLM.from_config(backbone_config)
+            # Skipping the random initialization of weights that are about to be replaced saves about a second.
+            with no_init_weights():
+                self.backbone = AutoModelForMaskedLM.from_config(backbone_config)
+            self.backbone.tie_weights()
             if dtype != torch.float32:
                 self.backbone = self.backbone.to(dtype=dtype)
         else:
@@ -132,12 +140,15 @@ class TwoTowerRankerModel(nn.Module):
         last_hidden = out.hidden_states[-1]  # (B, L, H)
         bsz = input_ids.size(0)
         batch_idx = torch.arange(bsz, device=input_ids.device)
-        head_dtype = self.ctx_proj[0].weight.dtype
-        mask_h = last_hidden[batch_idx, mask_positions].to(head_dtype)  # (B, H)
-        ctx_vec = F.normalize(self.ctx_proj(mask_h).float(), p=2, dim=-1)  # (B, D)
+        ctx_vec = self.project_context(last_hidden[batch_idx, mask_positions])
         mask_logits = out.logits[batch_idx, mask_positions].float()  # (B, V)
         mask_log_probs = F.log_softmax(mask_logits, dim=-1)
         return ctx_vec, mask_log_probs
+
+    def project_context(self, mask_hidden: torch.Tensor) -> torch.Tensor:
+        """Hidden states at the mask (B, H) -> context vectors (B, proj_dim)."""
+        head_dtype = self.ctx_proj[0].weight.dtype
+        return F.normalize(self.ctx_proj(mask_hidden.to(head_dtype)).float(), p=2, dim=-1)
 
     def score_batch(
         self,
@@ -184,6 +195,12 @@ class TwoTowerRankerModel(nn.Module):
 class TwoTowerScorer(BaseContextScorer):
     """Inference wrapper exposing a trained TwoTowerRankerModel as a BaseContextScorer."""
 
+    is_joint_ranker = True  # Already incorporates channel + context + keep-prior!
+    supports_batching = True
+    MAX_CONTEXT_CHARS = 380
+    # Log-prob given to a typed non-word instead of whatever its subwords would score
+    UNKNOWN_ORIGINAL_LOGP = -14.0
+
     def __init__(
         self,
         checkpoint_dir: str,
@@ -222,107 +239,53 @@ class TwoTowerScorer(BaseContextScorer):
         self.vram_mb = get_vram_mb(device)
         self.param_count_m = sum(p.numel() for p in self.model.parameters()) / 1e6
 
-        self.mask_token = self.tokenizer.mask_token or "<mask>"
-        self.mask_token_id = self.tokenizer.mask_token_id
-        sample_sp = self.tokenizer.encode(" hello", add_special_tokens=False)
-        sample_ns = self.tokenizer.encode("hello", add_special_tokens=False)
-        self.uses_space_prefix = (sample_sp != sample_ns) and len(sample_sp) == 1
-        self._tok_cache: Dict[str, List[int]] = {}
-        self.is_joint_ranker = True  # Already incorporates channel + context + keep-prior!
-
-    def _encode_word(self, word: str, need_space: bool) -> List[int]:
-        key = f"{' ' if need_space else ''}{word}"
-        cached = self._tok_cache.get(key)
-        if cached is not None:
-            return cached
-        ids = self.tokenizer.encode(key, add_special_tokens=False) or self.tokenizer.encode(word, add_special_tokens=False)
-        self._tok_cache[key] = ids
-        return ids
+        self.runner = MaskedLMRunner(self.model.backbone, self.tokenizer, device, self.MAX_CONTEXT_CHARS)
 
     @torch.inference_mode()
-    def score_rich_candidates(
-        self,
-        text_before: str,
-        target_word: str,
-        text_after: str,
-        candidates: List[Candidate],
-        is_known: bool,
-    ) -> Dict[str, float]:
-        left = text_before[-380:].rstrip(" ")
-        right = text_after[:380].lstrip(" ")
-        need_space = self.uses_space_prefix and (len(left) > 0 and not left.endswith(("\n", "(", "[", '"', "'")))
-        sep_l = " " if (left and not left.endswith(("\n", "(", "[", '"', "'"))) else ""
-        sep_r = " " if (right and right[0] not in ".,;:!?)]}'\"") else ""
+    def score_requests(self, requests: Sequence[ScoreRequest]) -> List[Dict[str, float]]:
+        context = self.runner.score(requests, unknown_original_logp=self.UNKNOWN_ORIGINAL_LOGP)
 
-        masked_text = f"{left}{sep_l}{self.mask_token}{sep_r}{right}"
-        enc = self.tokenizer(masked_text, return_tensors="pt", truncation=True, max_length=256)
-        enc = {k: v.to(self.device) for k, v in enc.items()}
-        mask_pos = (enc["input_ids"][0] == self.mask_token_id).nonzero(as_tuple=True)[0]
-        if len(mask_pos) == 0:
-            return {c.word: c.channel_logp for c in candidates}
-        m_idx = mask_pos[0:1]
+        # Pad every request to the same number of candidates. The padding is scored too, and then ignored.
+        width = context.candidate_logp.size(1)
+        no_chars = [0] * MAX_WORD_CHARS
+        chars: List[List[List[int]]] = []
+        feats: List[List[List[float]]] = []
+        original: List[int] = []
+        for r in requests:
+            gap = width - len(r.candidates)
+            chars.append([encode_word_chars(c.word) for c in r.candidates] + [no_chars] * gap)
+            known = 1.0 if r.is_known else 0.0
+            feats.append(
+                [
+                    [c.channel_logp, c.freq_logp, c.edit_dist, float(c.phonetic_match), float(c.is_original), known]
+                    for c in r.candidates
+                ]
+                + [[0.0] * 6] * gap
+            )
+            original.append(next((i for i, c in enumerate(r.candidates) if c.is_original), 0))
 
-        ctx_vec, mask_lp = self.model.encode_context(enc["input_ids"], enc["attention_mask"], m_idx)
+        def on_device(values, dtype: torch.dtype) -> torch.Tensor:
+            return torch.tensor(values, dtype=dtype, device=self.device)
 
-        # Gather MLM log-prob per candidate:
-        # - Single-token candidates: instant lookup from the 1-mask forward pass.
-        # - Multi-token valid candidates (e.g. "don't", "I'm", "it's", "every time", "compromising"):
-        #   true multi-mask scoring (one fast batched pass per distinct token length) so contractions
-        #   and longer words are NEVER penalized for splitting into 2 subwords!
-        # - Unknown non-word originals: OOV floor so accidental subword prefixes (e.g. "com" in "comprosoming")
-        #   never beat genuine words.
-        mlm_lps: List[float] = [-14.0] * len(candidates)
-        multi_by_len: Dict[int, List[Tuple[int, List[int]]]] = {}
-        for idx_c, c in enumerate(candidates):
-            if c.is_original and not is_known:
-                mlm_lps[idx_c] = -14.0
-                continue
-            ids = self._encode_word(c.word, need_space)
-            if len(ids) == 1:
-                mlm_lps[idx_c] = float(mask_lp[0, ids[0]].item())
-            elif 2 <= len(ids) <= 4:
-                multi_by_len.setdefault(len(ids), []).append((idx_c, ids))
-            else:
-                mlm_lps[idx_c] = float(mask_lp[0, ids[0]].item()) - 0.6 * max(0, len(ids) - 1)
-
-        if multi_by_len:
-            left_ids = self.tokenizer.encode(left, add_special_tokens=False)[-110:]
-            right_ids = self.tokenizer.encode((sep_r + right) if right else "", add_special_tokens=False)[:110]
-            bos = [self.tokenizer.cls_token_id] if self.tokenizer.cls_token_id is not None else ([self.tokenizer.bos_token_id] if self.tokenizer.bos_token_id is not None else [])
-            eos = [self.tokenizer.sep_token_id] if self.tokenizer.sep_token_id is not None else ([self.tokenizer.eos_token_id] if self.tokenizer.eos_token_id is not None else [])
-            for tok_len, group in multi_by_len.items():
-                seq = bos + left_ids + [self.mask_token_id] * tok_len + right_ids + eos
-                start_pos = len(bos) + len(left_ids)
-                m_input = torch.tensor([seq], dtype=torch.long, device=self.device)
-                m_attn = torch.ones_like(m_input)
-                m_logits = self.model.backbone(input_ids=m_input, attention_mask=m_attn).logits[0].float()
-                m_logp = F.log_softmax(m_logits[start_pos : start_pos + tok_len], dim=-1)
-                for idx_c, ids in group:
-                    lp = sum(float(m_logp[j, tid].item()) for j, tid in enumerate(ids))
-                    mlm_lps[idx_c] = lp / (tok_len ** 0.65)
-
-        orig_mlm = mlm_lps[0]
-        for i, c in enumerate(candidates):
-            if c.is_original:
-                orig_mlm = mlm_lps[i]
-                break
-
-        k = len(candidates)
-        typed_chars = torch.tensor([encode_word_chars(target_word)], dtype=torch.long, device=self.device)
-        cand_chars = torch.tensor([[encode_word_chars(c.word) for c in candidates]], dtype=torch.long, device=self.device)
-        t_mlm = torch.tensor([mlm_lps], dtype=torch.float32, device=self.device)
-        t_ch = torch.tensor([[c.channel_logp for c in candidates]], dtype=torch.float32, device=self.device)
-        t_fr = torch.tensor([[c.freq_logp for c in candidates]], dtype=torch.float32, device=self.device)
-        t_ed = torch.tensor([[c.edit_dist for c in candidates]], dtype=torch.float32, device=self.device)
-        t_ph = torch.tensor([[1.0 if c.phonetic_match else 0.0 for c in candidates]], dtype=torch.float32, device=self.device)
-        t_or = torch.tensor([[1.0 if c.is_original else 0.0 for c in candidates]], dtype=torch.float32, device=self.device)
-        t_kn = torch.tensor([[1.0 if is_known else 0.0] * k], dtype=torch.float32, device=self.device)
-        t_dl = torch.tensor([[lp - orig_mlm for lp in mlm_lps]], dtype=torch.float32, device=self.device)
-
+        channel, freq, edit, phonetic, is_original, is_known = on_device(feats, torch.float32).unbind(-1)
+        mlm = context.candidate_logp
         logits = self.model.score_batch(
-            ctx_vec, typed_chars, cand_chars, t_mlm, t_ch, t_fr, t_ed, t_ph, t_or, t_kn, t_dl
-        )[0]
-        return {c.word: float(logits[i].item()) for i, c in enumerate(candidates)}
+            ctx_vec=self.model.project_context(context.mask_hidden),
+            typed_chars=on_device([encode_word_chars(r.target_word) for r in requests], torch.long),
+            cand_chars=on_device(chars, torch.long),
+            cand_mlm_lp=mlm,
+            cand_channel_lp=channel,
+            cand_freq_lp=freq,
+            cand_edit_dist=edit,
+            cand_phon=phonetic,
+            cand_is_orig=is_original,
+            cand_is_known=is_known,
+            cand_mlm_delta=mlm - mlm.gather(1, on_device(original, torch.long).unsqueeze(1)),
+        ).tolist()
+        return [
+            {c.word: row[i] if found else c.channel_logp for i, c in enumerate(r.candidates)}
+            for r, row, found in zip(requests, logits, context.has_mask)
+        ]
 
     def score_candidates(
         self,
@@ -344,4 +307,4 @@ class TwoTowerScorer(BaseContextScorer):
             )
             for w in candidates
         ]
-        return self.score_rich_candidates(text_before, target_word, text_after, dummy, is_known=False)
+        return self.score_requests([ScoreRequest(text_before, target_word, text_after, dummy, is_known=False)])[0]
