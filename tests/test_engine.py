@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import re
 import sys
 from pathlib import Path
 from typing import Dict, List
@@ -14,7 +15,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from engine.candidates import Candidate, CandidateGenerator, qwerty_sub_cost, weighted_damerau_levenshtein
-from engine.corrector import FlowFixEngine
+from engine.corrector import EngineConfig, FlowFixEngine
 from engine.scorers import BaseContextScorer, MaskedLMRunner, ScoreRequest
 
 GENERATOR = CandidateGenerator()
@@ -303,6 +304,62 @@ def test_teacher_availability_mask_independent_of_order() -> None:
     kl, mm = compute_distill_losses(logits, t_scores, mask, targets, teacher_valid=valid)
     assert kl[0].item() == 0.0 and mm[0].item() == 0.0
     assert kl[1].item() > 0.0
+
+
+class EagerScorer(BaseContextScorer):
+    """Always prefers a replacement, so a word is only safe if it never reaches the model."""
+
+    is_joint_ranker = True
+
+    def score_candidates(self, text_before, target_word, text_after, candidates) -> Dict[str, float]:
+        return {c: 0.0 if c == target_word.lower() else 10.0 for c in candidates}
+
+
+def test_italian_is_kept_from_the_english_model() -> None:
+    engine = FlowFixEngine(EagerScorer("eager", "cpu"), candidates=GENERATOR)
+
+    def type_out(text: str) -> str:
+        """Each word is judged as it is finished, seeing only what came before it."""
+        out = ""
+        for part in re.split(r"([^\W\d_]+(?:'[^\W\d_]+)*)", text):
+            out += engine.correct_word(out, part).replacement if part[:1].isalpha() else part
+        return out
+
+    clean = "Domani vado al mercato con mia sorella. Non ho ancora finito, l'ho detto anche all'inizio."
+    assert type_out(clean) == clean
+    assert engine.correct_text(clean) == (clean, [])
+    # English words are common in Italian text
+    mixed = "Domani abbiamo un meeting con il team per il nuovo software."
+    assert type_out(mixed) == mixed
+
+    # One language after the other
+    italian = engine.italian
+    assert italian.is_italian("We will send the report. Domani vado al ", "mercato")
+    assert not italian.is_italian("Domani vado al mercato. Then I will send ", "teh")
+    assert italian.is_italian("Tom ", "ha"), "a name says nothing about the language"
+    # Slips in English that happen to be Italian words
+    for before, slip in (("I am going ", "ti"), ("I will put it in ", "te"), ("We need more ", "tome")):
+        assert not italian.is_italian(before, slip), slip
+
+    off = FlowFixEngine(EagerScorer("eager", "cpu"), EngineConfig(italian=False), GENERATOR)
+    assert off.correct_word("Domani vado al ", "mercato").action == "replace"
+
+
+def test_italian_fixes() -> None:
+    engine = FlowFixEngine(EagerScorer("eager", "cpu"), candidates=GENERATOR)
+    before = "Domani vado al mercato con mia "
+
+    def fix(word: str, after: str = " e poi") -> str:
+        return engine.correct_word(before, word, after).replacement
+
+    for typed, wanted in (("sorela", "sorella"), ("perche", "perch\u00e9"), ("citt\u00e1", "citt\u00e0"), ("piu", "pi\u00f9")):
+        assert fix(typed) == wanted, (typed, fix(typed))
+    assert engine.correct_word(before, "sorela").reason == "non_word:italian"
+    # An accent typed as an apostrophe, a brand after an elision, and chat spellings
+    assert fix("perche", "' ") == "perche" and fix("dell'IKEA") == "dell'IKEA" and fix("raga") == "raga"
+
+    engine.record_rejection("sorela", "sorella", "non_word")
+    assert fix("sorela") == "sorela"
 
 
 if __name__ == "__main__":

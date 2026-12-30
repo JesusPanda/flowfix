@@ -44,6 +44,8 @@ class EngineConfig:
     # Merge adjacent tokens that were accidentally split by a stray space ("to gether" -> "together")
     enable_merge: bool = True
     merge_margin: float = 3.0
+    # Recognize Italian text, keep the English model away from it, and fix clear Italian misspellings
+    italian: bool = True
 
 
 @dataclass
@@ -90,6 +92,7 @@ class FlowFixEngine:
         self.config = config or EngineConfig()
         # Independent of the model and slow to build, so a new engine can take over an existing one.
         self.candidates = candidates or CandidateGenerator(max_symspell_dist=2)
+        self.italian = self.candidates.italian if self.config.italian else None
         self.personal_allowlist: Set[str] = set()
         self.rejected_pairs: Set[Tuple[str, str]] = set()
 
@@ -243,6 +246,9 @@ class FlowFixEngine:
                 is_known_word=True,
             )
 
+        if self.italian is not None and self.italian.is_italian(text_before, target_word, text_after):
+            return self._decide_italian(target_word, text_after, t0)
+
         # In pure spacebar mode (no right context), be extra cautious with real words unless enabled
         allow_real = self.config.enable_real_word_fixes and (
             mode != "space" or len(text_after.strip()) > 0
@@ -299,6 +305,24 @@ class FlowFixEngine:
 
         request = ScoreRequest(text_before, target_word, text_after, cands, is_known)
         return _Pending(request, keystroke_ms, (time.perf_counter() - t0) * 1000.0)
+
+    def _decide_italian(self, word: str, text_after: str, t0: float) -> WordDecision:
+        """The model only knows English, so Italian words are settled by the dictionary alone."""
+        known = self.italian.is_word(word) or self.candidates.is_known_word(word)
+        fix = None if known else self.italian.best_fix(word, text_after)
+        if fix is not None and (word.lower(), fix[0].lower()) in self.rejected_pairs:
+            fix = None
+        replacement, confidence, cands = fix or (word, 1.0, [])
+        return WordDecision(
+            action="replace" if fix else "keep",
+            original=word,
+            replacement=preserve_casing(word, replacement) if fix else word,
+            confidence=round(confidence, 4),
+            reason="non_word:italian" if fix else "protected:italian",
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            is_known_word=known,
+            candidates=[(w, round(s, 3)) for w, s in cands],
+        )
 
     def _decide(self, pending: _Pending, ctx_scores: Dict[str, float], t0: float) -> WordDecision:
         """Turn context scores into a decision. `t0` is when scoring began."""
@@ -518,6 +542,8 @@ class FlowFixEngine:
             if c.source != "merge" or (p_low, c.word.lower()) not in self.rejected_pairs
         ]
         if not any(c.source == "merge" for c in cands):
+            return None
+        if self.italian is not None and self.italian.is_italian(text_before, phrase, text_after):
             return None
         gen = self.candidates
         allowlist = _AnyOf(self.personal_allowlist, gen.custom_protected)

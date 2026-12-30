@@ -6,6 +6,7 @@ import math
 import re
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
+from functools import cached_property
 from importlib import resources
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple
@@ -16,6 +17,8 @@ from rapidfuzz.distance import OSA
 from symspellpy import SymSpell, Verbosity
 from symspellpy.abstract_distance_comparer import AbstractDistanceComparer
 from symspellpy.editdistance import DistanceAlgorithm, EditDistance
+
+from engine.italian import Italian
 
 # Physical QWERTY 2D key coordinates (row, col with slight stagger)
 QWERTY_COORDS: Dict[str, Tuple[float, float]] = {
@@ -482,6 +485,10 @@ class CandidateGenerator:
         else:
             self._pool_cache.move_to_end(key)
         return pool
+
+    @cached_property
+    def italian(self) -> Italian:
+        return Italian(self.word_freq, self._in_dict, weighted_damerau_levenshtein)
 
     def _in_dict(self, low: str) -> bool:
         return (low in self.known_words and self.word_freq.get(low, 0) >= 3_000) or low in self.confusion_map

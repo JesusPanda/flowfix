@@ -7,6 +7,7 @@ A local, GPU-accelerated, real-time, context-aware typo and real-word auto-corre
 - **Fixes fast-typing typos automatically** — 1/2/3-edit keyboard slips (`wringly` → `wrongly`, `reasehrh` → `research`), dropped/doubled letters (`flaggs`, `basicaly`), and phonetic mistakes (`kash` → `cache`).
 - **Fixes real-word context errors** — catches valid dictionary words that don't fit the sentence (`world` → `word`, `know` → `now`, `here` → `where`, `thing` → `think`) via **delayed trailing lookahead** (1–3 words behind the cursor).
 - **Protects what must never be touched** — proper names (first + last names, honorifics, diacritics), numbers/dates/versions, code, LaTeX math, URLs, filenames, YAML frontmatter, wikilinks, tags, casual slang (`lowkey`, `idk`), password fields, and your Obsidian vault vocabulary.
+- **Understands when you switch to Italian** — works out from the surrounding words whether you are writing English or Italian, leaves correct Italian alone, and fixes only clear Italian misspellings (`sorela` → `sorella`, `perche` → `perché`). Other languages are not recognized yet.
 - **Learns from your backspaces** — pressing Backspace right after a fix reverts it and remembers not to repeat it; manually correcting `X` → `Y` updates your personal confusion table.
 - **100% local & private** — runs strictly on `127.0.0.1:8765` with `Host` and pinned `Origin` checks (`app://obsidian.md` and `chrome-extension://edoihophemphcpaplfnflimocdnfmjom` only; web pages and other extensions get `403`).
 
@@ -24,7 +25,7 @@ You don't need to keep all three models on disk. Switch tiers anytime from **Obs
 
 ## Repository Layout
 
-- `engine/` — Autocorrect engine, Two-Tower ranker, training script, and FastAPI daemon (`guards.py`, `candidates.py`, `scorers.py`, `two_tower.py`, `corrector.py`, `daemon.py`, `noise_generator.py`, `train_two_tower.py`)
+- `engine/` — Autocorrect engine, Two-Tower ranker, training script, and FastAPI daemon (`guards.py`, `candidates.py`, `italian.py`, `scorers.py`, `two_tower.py`, `corrector.py`, `daemon.py`, `noise_generator.py`, `train_two_tower.py`)
 - `obsidian-plugin/` — CodeMirror 6 Obsidian plugin (`flowfix`, TypeScript + esbuild, 175 tests)
 - `chrome-extension/` — Manifest V3 Chrome extension (`dist/` ready to load unpacked)
 - `scripts/start-daemon.ps1` — PowerShell launcher with `-Tier small|medium|large`
