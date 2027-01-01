@@ -13,8 +13,9 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from symspellpy import SymSpell, Verbosity
+from symspellpy import Verbosity
 
+from engine.compact import CompactSymSpell
 from engine.guards import COMMON_FIRST_NAMES
 
 _DICTIONARY = Path(__file__).with_name("italian_words.txt")
@@ -72,10 +73,9 @@ class Italian:
             self.freq[word] = int(count)
         self._total = float(sum(self.freq.values()))
         # One edit is as far as it is safe to go without a context model, and keeps the index small.
-        self._symspell = SymSpell(max_dictionary_edit_distance=1, prefix_length=7)
+        self._symspell = CompactSymSpell(self.freq, max_dictionary_edit_distance=1)
         self._unaccented: Dict[str, str] = {}
-        for word, count in self.freq.items():
-            self._symspell.create_dictionary_entry(word, count)
+        for word in self.freq:
             plain = strip_accents(word)
             if plain != word and plain not in self.freq:
                 self._unaccented.setdefault(plain, word)  # The file is sorted by frequency

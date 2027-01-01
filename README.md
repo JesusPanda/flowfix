@@ -25,10 +25,11 @@ You don't need to keep all three models on disk. Switch tiers anytime from **Obs
 
 ## Repository Layout
 
-- `engine/` — Autocorrect engine, Two-Tower ranker, training script, and FastAPI daemon (`guards.py`, `candidates.py`, `italian.py`, `scorers.py`, `two_tower.py`, `corrector.py`, `daemon.py`, `noise_generator.py`, `train_two_tower.py`)
+- `engine/` — Autocorrect engine, Two-Tower ranker, training script, and FastAPI daemon (`guards.py`, `candidates.py`, `italian.py`, `compact.py`, `scorers.py`, `two_tower.py`, `corrector.py`, `daemon.py`, `noise_generator.py`, `train_two_tower.py`)
 - `obsidian-plugin/` — CodeMirror 6 Obsidian plugin (`flowfix`, TypeScript + esbuild, 175 tests)
 - `chrome-extension/` — Manifest V3 Chrome extension (`dist/` ready to load unpacked)
 - `scripts/start-daemon.ps1` — PowerShell launcher with `-Tier small|medium|large`
+- `scripts/profile-memory.py` — Shows what the daemon's memory goes to and how fast corrections are (`--device mps|cpu|cuda:0`)
 - `tests/test_engine.py` — Model-independent engine tests (run these when trying a new model architecture)
 - `tests/test_daemon_protocol.py` — Daemon protocol & security middleware integration tests
 - `docs/`

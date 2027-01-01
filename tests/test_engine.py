@@ -170,6 +170,94 @@ def test_runner_matches_one_plain_pass_per_word() -> None:
         assert model(torch.tensor([[2, 4, 3]])).logits.shape[1] == 3, "the model must be left as it was found"
 
 
+def random_requests(rng: random.Random, count: int) -> List[ScoreRequest]:
+    def text(most: int) -> str:
+        return " ".join(f"w{rng.randrange(40)}" for _ in range(rng.randint(0, most)))
+
+    def candidates() -> List[Candidate]:
+        words = ["w4"] + rng.sample(["don't", "w7 w8", "w10", "w11", "w12", "w3 w4 w5"], rng.randint(1, 6))
+        return [Candidate(w, -1.0, -2.0, 1.0, False, i == 0, "test") for i, w in enumerate(words)]
+
+    return [ScoreRequest(text(110) + " ", "w4", " " + text(30), candidates(), rng.random() < 0.5) for _ in range(count)]
+
+
+@torch.inference_mode()
+def test_fixed_shapes_change_no_score_and_stay_few() -> None:
+    """Metal keeps something in memory for every new shape, so text of any length must map to a few of them."""
+    import json
+    import tempfile
+    from engine.two_tower import TwoTowerRankerModel, TwoTowerScorer, save_two_tower_int8_safetensors
+
+    rng = random.Random(0)
+    batches = [random_requests(rng, rng.choice((1, 1, 1, 2, 3, 5))) for _ in range(60)]
+    for name, model, tokenizer in tiny_models():
+        runner = MaskedLMRunner(model, tokenizer, "cpu", max_context_chars=380)
+        plain = [runner.score(b).candidate_logp for b in batches]
+        runner.fixed_shapes = True
+        shapes = set()
+        hook = model.register_forward_pre_hook(lambda _m, _a, kw: shapes.add(tuple(kw["input_ids"].shape)), with_kwargs=True)
+        for batch, want in zip(batches, plain):
+            got = runner.score(batch).candidate_logp
+            assert torch.allclose(got[: want.size(0), : want.size(1)], want, atol=1e-4), name
+        hook.remove()
+        runner.close()
+        assert all(width in (32, 64, 128, 256) for _, width in shapes), shapes
+
+    # `model` is the ModernBERT one here
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td)
+        ranker = TwoTowerRankerModel(backbone_config=model.config, proj_dim=32)
+        ranker.backbone.load_state_dict(model.state_dict())
+        ranker.backbone.tie_weights()
+        save_two_tower_int8_safetensors(ranker, path / "two_tower_weights.safetensors")
+        tokenizer.save_pretrained(td)
+        model.config.save_pretrained(td)
+        (path / "ranker_config.json").write_text(json.dumps({"backbone_id": "tiny", "proj_dim": 32}), encoding="utf-8")
+        scorer = TwoTowerScorer(td, device="cpu")
+        plain_scores = [scorer.score_requests(b) for b in batches]
+        scorer.fixed_shapes = True
+        shapes = set()
+        forward = scorer.model.forward_unified
+
+        def spy(*args, **kwargs):
+            shapes.add(tuple(tuple(a.shape) for a in args))
+            return forward(*args, **kwargs)
+
+        scorer.model.forward_unified = spy
+        for batch, want in zip(batches, plain_scores):
+            for got_row, want_row in zip(scorer.score_requests(batch), want):
+                assert got_row.keys() == want_row.keys()
+                assert all(abs(got_row[w] - want_row[w]) < 1e-3 for w in want_row), (got_row, want_row)
+        assert len(shapes) <= 25, len(shapes)
+        scorer.unload()
+
+
+def test_compact_index_matches_symspell() -> None:
+    from symspellpy import SymSpell, Verbosity
+    from engine.compact import CompactCounts, CompactSymSpell
+
+    rng = random.Random(0)
+    # Short words from few letters, for many neighbours and many ties
+    words = {"".join(rng.choices("abcd\u00e9", k=rng.randint(1, 9))): rng.randint(1, 50) for _ in range(4000)}
+    for distance in (1, 2):
+        reference = SymSpell(max_dictionary_edit_distance=distance, prefix_length=7)
+        for w, count in words.items():
+            reference.create_dictionary_entry(w, count)
+        compact = CompactSymSpell(dict(words), distance)
+        for _ in range(400):
+            typed = "".join(rng.choices("abcd\u00e9", k=rng.randint(0, 10)))
+            for verbosity in (Verbosity.ALL, Verbosity.CLOSEST, Verbosity.TOP):
+                found, wanted = (
+                    [(s.term, s.distance, s.count) for s in index.lookup(typed, verbosity)] for index in (compact, reference)
+                )
+                assert found == wanted, (typed, distance, verbosity)
+
+    counts = CompactCounts([*words.items(), ("a", 7), ("a", 9)])
+    assert all(counts.get(w) == c for w, c in words.items() if w != "a")
+    assert counts.get("a") == 9 and counts.get("zzz") is None and counts.get("zzz", 3) == 3
+    assert CompactCounts(()).get("a") is None
+
+
 def test_extended_vocab_and_split_merge() -> None:
     # US spellings and modern words must be recognized as known words
     for word in ("favorite", "tumor", "catalog", "artifact", "cannot"):

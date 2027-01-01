@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 import re
+import sys
+from array import array
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 from functools import cached_property
@@ -14,10 +16,11 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 import jellyfish
 from rapidfuzz import fuzz, process
 from rapidfuzz.distance import OSA
-from symspellpy import SymSpell, Verbosity
+from symspellpy import Verbosity
 from symspellpy.abstract_distance_comparer import AbstractDistanceComparer
 from symspellpy.editdistance import DistanceAlgorithm, EditDistance
 
+from engine.compact import CompactCounts, CompactSymSpell
 from engine.italian import Italian
 
 # Physical QWERTY 2D key coordinates (row, col with slight stagger)
@@ -342,16 +345,15 @@ class CandidateGenerator:
     """Sub-millisecond multi-source candidate generator & noisy-channel scorer."""
 
     def __init__(self, max_symspell_dist: int = 2) -> None:
-        self.symspell = SymSpell(
-            max_dictionary_edit_distance=max_symspell_dist,
-            prefix_length=7,
-            distance_comparer=EditDistance(DistanceAlgorithm.USER_PROVIDED, _FastOSA()),
-        )
+        # What SymSpell may suggest. `word_freq` also has words that are known but never suggested.
+        suggestable: Dict[str, int] = {}
         dict_path = str(resources.files("symspellpy").joinpath("frequency_dictionary_en_82_765.txt"))
-        self.symspell.load_dictionary(dict_path, term_index=0, count_index=1)
+        with open(dict_path, encoding="utf-8-sig") as f:
+            for line in f:
+                w, cnt = line.split()
+                suggestable[w] = suggestable.get(w, 0) + int(cnt)
 
-        # Build fast lookup tables from SymSpell's frequency dictionary
-        self.word_freq: Dict[str, int] = dict(self.symspell.words)
+        self.word_freq: Dict[str, int] = dict(suggestable)
         # Ensure common English contractions are in the dictionary
         for c_word in APOSTROPHE_FIXES.values():
             low = c_word.lower()
@@ -370,21 +372,25 @@ class CandidateGenerator:
                     w, cnt_i = parts[0], int(parts[1])
                     if self.word_freq.get(w, 0) < cnt_i:
                         self.word_freq[w] = cnt_i
-                        self.symspell.create_dictionary_entry(w, cnt_i)
+                        suggestable[w] = suggestable.get(w, 0) + cnt_i
+
+        self.symspell = CompactSymSpell(
+            suggestable,
+            max_dictionary_edit_distance=max_symspell_dist,
+            distance_comparer=EditDistance(DistanceAlgorithm.USER_PROVIDED, _FastOSA()),
+        )
 
         # Bigram counts back generalized split search and split-phrase priors
-        self.bigram_freq: Dict[str, int] = {}
+        self.bigram_freq = CompactCounts(())
         try:
             bg_path = str(resources.files("symspellpy").joinpath("frequency_bigramdictionary_en_243_342.txt"))
             with open(bg_path, encoding="utf-8-sig") as f:
-                for line in f:
-                    a, b, cnt = line.split()
-                    self.bigram_freq[f"{a} {b}"] = int(cnt)
+                self.bigram_freq = CompactCounts((f"{a} {b}", int(cnt)) for a, b, cnt in map(str.split, f))
         except Exception:
             pass
 
         self.total_freq: float = float(sum(self.word_freq.values())) or 1.0
-        self.known_words: Set[str] = set(self.word_freq.keys())
+        self.known_words = self.word_freq.keys()
         # High-frequency vocabulary subset (top 55k words) for rapid 3-edit fallback & phonetics
         sorted_words = sorted(self.word_freq.items(), key=lambda kv: kv[1], reverse=True)
         self.top_vocab: List[str] = [w for w, _ in sorted_words[:55_000]]
@@ -393,9 +399,10 @@ class CandidateGenerator:
         self.phonetic_index: Dict[str, List[str]] = defaultdict(list)
         self._phonetic_keys: Dict[str, str] = {}
         # Frequency ranks by (first letter, length), so the fuzzy fallback never scans the whole vocabulary
-        self._rank_buckets: Dict[Tuple[str, int], List[int]] = defaultdict(list)
+        self._rank_buckets: Dict[Tuple[str, int], array] = defaultdict(lambda: array("i"))
         for rank, w in enumerate(self.top_vocab):
-            pk = self._phonetic_keys[w] = phonetic_key(w)
+            # Many words sound alike, so keep each key only once
+            pk = self._phonetic_keys[w] = sys.intern(phonetic_key(w))
             if pk and len(self.phonetic_index[pk]) < 12:
                 self.phonetic_index[pk].append(w)
             self._rank_buckets[w[0], len(w)].append(rank)
