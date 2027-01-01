@@ -32,14 +32,23 @@ except ImportError:  # Other transformers versions: load the same weights, only 
     from contextlib import nullcontext as no_init_weights
 
 from engine.candidates import Candidate
-from engine.scorers import BaseContextScorer, ScoreRequest, get_vram_mb
+from engine.scorers import (
+    SEQ_BUCKETS,
+    BaseContextScorer,
+    ScoreRequest,
+    get_vram_mb,
+    needs_fixed_shapes,
+    round_up_candidates,
+    round_up_count,
+    round_up_length,
+)
 
 # Printable ASCII character vocabulary (0=PAD, 1=UNK, 2..97=ASCII 32..127)
 CHAR_VOCAB_SIZE = 98
 MAX_WORD_CHARS = 24
 
 # Static CUDA Graph bucket configurations (Windows-native, zero Triton dependency)
-GRAPH_SEQ_BUCKETS: Tuple[int, ...] = (32, 64, 128, 256)
+GRAPH_SEQ_BUCKETS: Tuple[int, ...] = SEQ_BUCKETS
 GRAPH_MAX_CANDS: int = 16
 # (B_items, B_rows, seq_buckets) covering single-word (with 0..3 multi-token groups) & 1..8 word batches
 GRAPH_BUCKET_SPECS: Tuple[Tuple[int, int, Tuple[int, ...]], ...] = (
@@ -137,40 +146,40 @@ def load_two_tower_weights(ckpt_dir: Path, load_dtype: torch.dtype) -> Dict[str,
     """Load TwoTower weights from deduplicated INT8 .safetensors (preferred) or legacy .pt."""
     sf_path = ckpt_dir / "two_tower_weights.safetensors"
     if sf_path.exists():
-        raw_tensors: Dict[str, torch.Tensor] = {}
+        state: Dict[str, torch.Tensor] = {}
+        used_scales: set[str] = set()
+        # One tensor at a time, so the packed and unpacked weights are never all in memory together
         with safe_open(str(sf_path), framework="pt", device="cpu") as f:
             meta = f.metadata() or {}
             if meta.get("format") != "flowfix_int8_v1":
                 raise ValueError(f"Unsupported safetensors format in {sf_path}: {meta.get('format')!r}")
+            names = set(f.keys())
             for k in f.keys():
-                raw_tensors[k] = f.get_tensor(k)
+                if k.endswith(".__scale__"):
+                    continue
+                t = f.get_tensor(k)
+                scale_key = f"{k}.__scale__"
+                if t.dtype == torch.int8:
+                    if scale_key not in names:
+                        raise ValueError(f"Malformed INT8 checkpoint {sf_path}: missing scale tensor {scale_key!r}")
+                    scale = f.get_tensor(scale_key).float()
+                    if t.ndim != 2 or tuple(scale.shape) != (t.shape[0], 1):
+                        raise ValueError(
+                            f"Malformed INT8 scale shape for {k!r}: weight={tuple(t.shape)}, scale={tuple(scale.shape)}"
+                        )
+                    if not torch.isfinite(scale).all() or (scale <= 0).any():
+                        raise ValueError(f"Malformed INT8 scale values (non-finite or <=0) for {k!r}")
+                    used_scales.add(scale_key)
+                    state[k] = t.float().mul_(scale).to(load_dtype)
+                elif scale_key in names:
+                    raise ValueError(f"Unexpected scale tensor {scale_key!r} for non-int8 weight {k!r} ({t.dtype})")
+                elif t.is_floating_point():
+                    # A copy, because the original keeps the whole file mapped
+                    state[k] = t.to(load_dtype, copy=True)
+                else:
+                    state[k] = t.clone()
 
-        state: Dict[str, torch.Tensor] = {}
-        used_scales: set[str] = set()
-        for k, t in raw_tensors.items():
-            if k.endswith(".__scale__"):
-                continue
-            scale_key = f"{k}.__scale__"
-            if t.dtype == torch.int8:
-                if scale_key not in raw_tensors:
-                    raise ValueError(f"Malformed INT8 checkpoint {sf_path}: missing scale tensor {scale_key!r}")
-                scale = raw_tensors[scale_key].float()
-                if t.ndim != 2 or tuple(scale.shape) != (t.shape[0], 1):
-                    raise ValueError(
-                        f"Malformed INT8 scale shape for {k!r}: weight={tuple(t.shape)}, scale={tuple(scale.shape)}"
-                    )
-                if not torch.isfinite(scale).all() or (scale <= 0).any():
-                    raise ValueError(f"Malformed INT8 scale values (non-finite or <=0) for {k!r}")
-                used_scales.add(scale_key)
-                state[k] = (t.float() * scale).to(load_dtype)
-            elif scale_key in raw_tensors:
-                raise ValueError(f"Unexpected scale tensor {scale_key!r} for non-int8 weight {k!r} ({t.dtype})")
-            elif t.is_floating_point():
-                state[k] = t.to(load_dtype)
-            else:
-                state[k] = t
-
-        orphan_scales = [k for k in raw_tensors if k.endswith(".__scale__") and k not in used_scales]
+        orphan_scales = [k for k in names if k.endswith(".__scale__") and k not in used_scales]
         if orphan_scales:
             raise ValueError(f"Orphan scale tensors in {sf_path}: {orphan_scales[:5]}")
 
@@ -572,7 +581,7 @@ class TwoTowerScorer(BaseContextScorer):
     supports_batching = True
     MAX_CONTEXT_CHARS = 380
     MAX_SIDE_TOKENS = 120
-    WORD_CACHE_SIZE = 50_000
+    WORD_CACHE_SIZE = 10_000
 
     def __init__(
         self,
@@ -583,6 +592,7 @@ class TwoTowerScorer(BaseContextScorer):
     ) -> None:
         super().__init__(checkpoint_dir, device)
         self.slice_lm_head = bool(slice_lm_head)
+        self.fixed_shapes = needs_fixed_shapes(device)
         self.use_cuda_graphs = bool(use_cuda_graphs) and device.startswith("cuda") and torch.cuda.is_available()
         self._cuda_device_idx = int(device.split(":")[1]) if (device.startswith("cuda") and ":" in device) else 0
 
@@ -1018,6 +1028,9 @@ class TwoTowerScorer(BaseContextScorer):
                 logits_cpu = slot.logits[:b_items, :max_k].tolist()
         else:
             n_slots = need_slots
+            if self.fixed_shapes:
+                b_items, b_rows = round_up_count(b_items), round_up_count(b_rows)
+                max_seq, max_k = round_up_length(max_seq), round_up_candidates(max_k)
             n_i64, n_f32 = _packed_sizes(b_items, b_rows, max_seq, max_k, n_slots)
             cpu_i64 = torch.empty((n_i64,), dtype=torch.long)
             cpu_f32 = torch.empty((n_f32,), dtype=torch.float32)

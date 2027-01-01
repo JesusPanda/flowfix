@@ -37,6 +37,29 @@ def free_gpu_memory(device: str) -> None:
             torch.mps.synchronize()
 
 
+# Metal compiles the model anew for every tensor shape it has not seen and keeps the result for good, so text of ever
+# changing length would use more and more memory. Rounding sizes up leaves only a handful of shapes.
+SEQ_BUCKETS: Tuple[int, ...] = (32, 64, 128, 256)
+CANDIDATE_BUCKET = 16
+
+
+def needs_fixed_shapes(device: str) -> bool:
+    return device.startswith("mps")
+
+
+def round_up_length(n: int) -> int:
+    return next((size for size in SEQ_BUCKETS if n <= size), n)
+
+
+def round_up_count(n: int) -> int:
+    """To a power of two."""
+    return 1 << max(0, n - 1).bit_length()
+
+
+def round_up_candidates(n: int) -> int:
+    return -(-n // CANDIDATE_BUCKET) * CANDIDATE_BUCKET
+
+
 @dataclass
 class ScoreRequest:
     """One word to judge in its context."""
@@ -95,6 +118,7 @@ class BaseContextScorer(ABC):
             torch.cuda.synchronize(self.device)
         elif self.device == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "synchronize"):
             torch.mps.synchronize()
+            torch.mps.empty_cache()  # Left over from loading and compiling
 
     def unload(self) -> None:
         for attr in ("runner", "model", "tokenizer"):
@@ -135,13 +159,14 @@ class MaskedLMRunner:
     MAX_TOKENS = 256
     MAX_SIDE_TOKENS = 110
     MAX_WORD_TOKENS = 4
-    WORD_CACHE_SIZE = 50_000
+    WORD_CACHE_SIZE = 10_000
 
     def __init__(self, model: torch.nn.Module, tokenizer, device: str, max_context_chars: int) -> None:
         self.model = model
         self.tokenizer = tokenizer
         self.device = device
         self.max_context_chars = max_context_chars
+        self.fixed_shapes = needs_fixed_shapes(device)
         self.mask_token = tokenizer.mask_token or "<mask>"
         self.mask_token_id = tokenizer.mask_token_id
         self.pad_token_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
@@ -194,6 +219,11 @@ class MaskedLMRunner:
     def _forward(self, sequences: List[List[int]], positions: List[Tuple[int, int]]) -> Tuple[torch.Tensor, torch.Tensor]:
         """Return hidden states (P, H) and log-probs (P, V) at `positions`, given as (sequence, offset)."""
         width = max(map(len, sequences))
+        if self.fixed_shapes:
+            # The fillers repeat real rows and positions, and nobody reads their results.
+            width = round_up_length(width)
+            sequences = sequences + sequences[:1] * (round_up_count(len(sequences)) - len(sequences))
+            positions = positions + positions[:1] * (round_up_count(len(positions)) - len(positions))
         input_ids = torch.tensor(
             [seq + [self.pad_token_id] * (width - len(seq)) for seq in sequences], dtype=torch.long
         )
@@ -279,6 +309,11 @@ class MaskedLMRunner:
         # One lookup for all candidates, so the GPU is not asked for one number at a time.
         width = max(map(len, slots))
         empty = _Slot(0, [])
+        if self.fixed_shapes:
+            width = round_up_candidates(width)
+            fillers = round_up_count(len(slots)) - len(slots)
+            slots += [[empty]] * fillers
+            mask_rows += [0] * fillers
         vocab = logp.size(-1)
         index: List[int] = []
         weight: List[float] = []

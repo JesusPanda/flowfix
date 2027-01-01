@@ -131,7 +131,8 @@ Response:
 | `candidates` | `{word, score}[]`, optional | Best first. Scores are only comparable within one reply |
 
 These reasons are exactly what `FlowFixEngine.correct_word` already emits. `error_type` is
-`reason.split(":")[0]` when `action` is `replace`. Convert the engine's `(word, score)` tuples to objects.
+`reason.split(":")[0]` when `action` is `replace`. Words in Italian text get `protected:italian` or, for a clear
+misspelling, `non_word:italian`. Convert the engine's `(word, score)` tuples to objects.
 
 ## 4. `POST /correct-batch`
 

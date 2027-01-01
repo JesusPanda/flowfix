@@ -140,8 +140,8 @@ def load_saved_tier(state_file: Path, default: str = "medium") -> str:
 def _long_lived_objects():
     """Keep the garbage collector away from everything created in here, which is meant to stay.
 
-    The dictionary alone is a million objects. Walking them takes about 200 ms, in the middle of someone's typing,
-    and happens over and over while they are being created.
+    The libraries and dictionaries are hundreds of thousands of objects. Walking them takes long enough to notice in the
+    middle of someone's typing, and happens over and over while they are being created.
     """
     gc.unfreeze()  # Whatever this replaces must become collectable again, or its GPU memory is never released.
     gc.disable()
