@@ -247,6 +247,9 @@ select:disabled {
 #kept {
   padding-top: 8px;
 }
+#forgetAll {
+  margin-top: 8px;
+}
 ul {
   display: flex;
   flex-wrap: wrap;

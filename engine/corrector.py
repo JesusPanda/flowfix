@@ -124,6 +124,18 @@ class FlowFixEngine:
             if is_non_word:
                 self.add_allowlist_word(typed)
 
+    def forget_words(self, words: Iterable[str]) -> None:
+        """Take back earlier rejections of fixes for these words, so they can be fixed again."""
+        lows = {w.strip().lower() for w in words}
+        self.personal_allowlist = {w for w in self.personal_allowlist if w.lower() not in lows}
+        self.rejected_pairs = {p for p in self.rejected_pairs if p[0] not in lows}
+
+    def forget_everything(self) -> None:
+        """Drop all that was learned from the user's edits. Vault terms and ignored words are settings, and stay."""
+        self.personal_allowlist.clear()
+        self.rejected_pairs.clear()
+        self.candidates.personal_confusions.clear()
+
     def record_backspace_correction(
         self,
         typed_before: str,

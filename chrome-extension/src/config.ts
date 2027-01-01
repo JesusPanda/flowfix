@@ -13,6 +13,8 @@ export interface Settings {
   fixObviousNameTypos: boolean;
   properNameThreshold: number;
   highlightFixes: boolean;
+  /** Remember undone fixes and hand-corrected typos. Off, an undone fix only stays undone where it is. */
+  learnFromEdits: boolean;
   /** One word per line or comma-separated. */
   ignoreList: string;
   /** Words the user rejected a non-word fix for. */
@@ -38,6 +40,7 @@ export const DEFAULT_SETTINGS: Settings = {
   fixObviousNameTypos: PLUGIN_DEFAULTS.fixObviousNameTypos,
   properNameThreshold: PLUGIN_DEFAULTS.properNameThreshold,
   highlightFixes: PLUGIN_DEFAULTS.highlightFixes,
+  learnFromEdits: PLUGIN_DEFAULTS.learnFromEdits,
   ignoreList: "",
   rejectedWords: [],
   autoUpdateUI: PLUGIN_DEFAULTS.autoUpdateUI,

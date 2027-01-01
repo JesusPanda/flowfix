@@ -85,7 +85,11 @@ class SelfCorrection(BaseModel):
     typed_before_complete: bool = True
 
 
-Feedback = Union[Rejection, SelfCorrection]
+class Forget(BaseModel):
+    forget: Union[Literal["all"], List[str]]
+
+
+Feedback = Union[Rejection, SelfCorrection, Forget]
 
 
 class VaultVocab(BaseModel):
@@ -555,6 +559,7 @@ def create_app(
             "version": __version__,
             "protocol": 1,
             "instance_id": state.instance_id,
+            "can_forget": True,
         }
 
     def _models_payload() -> dict:
@@ -612,6 +617,12 @@ def create_app(
                 if not fb.accepted:
                     state.engine.record_rejection(fb.typed, fb.suggested, error_type=fb.error_type)
                 kind = "rejection"
+            elif isinstance(fb, Forget):
+                if fb.forget == "all":
+                    state.engine.forget_everything()
+                else:
+                    state.engine.forget_words(fb.forget)
+                kind = "forget"
             else:
                 state.engine.record_backspace_correction(
                     fb.typed_before_backspace,
@@ -734,7 +745,8 @@ def create_app(
                     code, body = _handle_batch(BatchRequest(**payload))
                     await websocket.send_json({"id": req_id, "type": "correct-batch", "status": code, "payload": body})
                 elif mtype == "feedback":
-                    fb = Rejection(**payload) if "typed" in payload else SelfCorrection(**payload)
+                    shape = Rejection if "typed" in payload else Forget if "forget" in payload else SelfCorrection
+                    fb = shape(**payload)
                     code, body = _handle_feedback(fb)
                     await websocket.send_json({"id": req_id, "type": "feedback", "status": code, "payload": body})
                 elif mtype == "vault-vocab":

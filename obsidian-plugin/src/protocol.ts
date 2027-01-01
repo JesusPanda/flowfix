@@ -12,6 +12,8 @@ export interface HealthResponse {
   version: string;
   protocol?: number;
   instance_id?: string;
+  /** Missing in daemons that cannot take back what they learned. */
+  can_forget?: boolean;
 }
 
 export interface CorrectRequest {
@@ -75,6 +77,21 @@ export interface SelfCorrection {
 }
 
 export type Feedback = Rejection | SelfCorrection;
+
+/** Sent like feedback, so that it takes its turn after the rejections it takes back. */
+export interface Forget {
+  forget: "all" | string[];
+}
+
+/** `later`: the daemon is unreachable and the request waits. `unsupported`: the daemon is too old. */
+export type ForgetOutcome = "done" | "later" | "unsupported";
+
+export function forgetProblem(outcome: ForgetOutcome): string | null {
+  if (outcome === "done") return null;
+  return outcome === "later"
+    ? "The daemon is not running. It will forget once it is back, unless you quit first."
+    : "Cleared here, but the daemon is an older version and still remembers. Update the daemon and try again.";
+}
 
 export interface VaultVocab {
   vault: string;

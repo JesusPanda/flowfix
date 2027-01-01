@@ -424,6 +424,37 @@ describe("learning from Backspace", () => {
   });
 });
 
+describe("with learning switched off", () => {
+  beforeEach(() => void (settings.learnFromEdits = false));
+
+  it("an undone fix stays undone there, but nothing is remembered", async () => {
+    await type("I saw teh ");
+    await backspace();
+    expect(text()).toBe("I saw teh ");
+    await type("cat ");
+    await settle();
+    expect(text()).toBe("I saw teh cat ");
+    expect(saved).toEqual([]);
+    expect(daemon.sent).toEqual([]);
+    await type("and teh ");
+    expect(text()).toBe("I saw teh cat and the ");
+  });
+  it("does not report retyped words", async () => {
+    daemon.nonWords = {};
+    await type("I recieve ");
+    await backspace(6);
+    await type("ceive ");
+    expect(text()).toBe("I receive ");
+    expect(daemon.sent).toEqual([]);
+  });
+  it("still respects words kept earlier", async () => {
+    memory.setRejectedWords(["teh"]);
+    await type("teh ");
+    await settle();
+    expect(text()).toBe("teh ");
+  });
+});
+
 describe("highlight", () => {
   it("marks the fix, then clears it", async () => {
     await type("teh ");

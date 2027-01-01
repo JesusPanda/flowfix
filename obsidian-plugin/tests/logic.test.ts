@@ -115,6 +115,20 @@ describe("memory", () => {
     expect(memory.blocksPair("World", "Word")).toBe(true);
     expect(memory.blocksPair("world", "would")).toBe(false);
   });
+  it("forgets a word taken off the list, and only that word", () => {
+    const memory = new Memory();
+    memory.reject("hsrd", "hard", "non_word");
+    memory.reject("itts", "it's", "non_word");
+    memory.reject("world", "word", "real_word");
+    memory.setRejectedWords(["itts"]);
+    expect(memory.blocksPair("hsrd", "hard")).toBe(false);
+    expect(memory.blocksPair("itts", "it's")).toBe(true);
+    expect(memory.blocksPair("world", "word")).toBe(true);
+    memory.setIgnored(["brb"]);
+    memory.clear();
+    expect(["itts", "world"].some((w) => memory.blocksPair(w, w === "itts" ? "it's" : "word"))).toBe(false);
+    expect(memory.blocksWord("brb")).toBe(true);
+  });
 });
 
 describe("settings", () => {

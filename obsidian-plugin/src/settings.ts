@@ -4,6 +4,9 @@ import type FlowFixPlugin from "./main";
 import { isTier, ModelSwitcher, TIERS } from "./models";
 import type { Channel } from "./updates";
 
+/** How long a second press still confirms. */
+const CONFIRM_MS = 4000;
+
 type Key = Extract<keyof FlowFixSettings, string>;
 
 const probability = (key: Key, name: string, desc: string, visible: () => boolean): SettingDefinition<Key> => ({
@@ -153,17 +156,29 @@ export class FlowFixSettingTab extends PluginSettingTab {
             desc: "Send note titles, aliases, tags and headings to the daemon so it recognizes them.",
             control: { type: "toggle", key: "syncVault" },
           },
+          {
+            name: "Learn from my edits",
+            desc: "Remember words you keep by undoing a fix, and typos you correct yourself. Turn this off if you often delete things without meaning anything by it.",
+            aliases: ["remember", "backspace", "undo"],
+            control: { type: "toggle", key: "learnFromEdits" },
+          },
         ],
       },
       {
         type: "list",
         heading: "Words you kept",
-        emptyState: "When you undo a fix, the word you kept appears here and is not changed again.",
+        emptyState: "While FlowFix learns from your edits, words you keep by undoing a fix appear here and are not changed again.",
         items: s().rejectedWords.map((word) => ({ name: word, id: word, searchable: false })),
         onDelete: (index) => {
-          s().rejectedWords.splice(index, 1);
-          void this.plugin.saveSettings().then(() => this.update());
+          const word = s().rejectedWords[index];
+          if (word !== undefined) void this.forget([word]);
         },
+      },
+      {
+        name: "Forget everything",
+        desc: "Clear the list above and everything the daemon learned from your edits, here and in Chrome. “Words to ignore” stay.",
+        aliases: ["reset", "clear", "learned"],
+        render: (setting) => this.renderForget(setting),
       },
       {
         name: "Highlight fixes",
@@ -260,6 +275,36 @@ export class FlowFixSettingTab extends PluginSettingTab {
     this.updatePaints.add(paint);
     paint();
     return () => void this.updatePaints.delete(paint);
+  }
+
+  /** There is no way back, so it takes a second press. */
+  private renderForget(setting: Setting): () => void {
+    let timer: number | undefined;
+    setting.addButton((button) => {
+      const reset = (): void => {
+        window.clearTimeout(timer);
+        timer = undefined;
+        button.setButtonText("Forget everything");
+      };
+      reset();
+      button.onClick(() => {
+        if (timer === undefined) {
+          button.setButtonText("Press again to forget");
+          timer = window.setTimeout(reset, CONFIRM_MS);
+          return;
+        }
+        reset();
+        void this.forget("all");
+      });
+    });
+    return () => window.clearTimeout(timer);
+  }
+
+  private async forget(what: "all" | string[]): Promise<void> {
+    const done = this.plugin.forget(what);
+    // The list is already shorter, while the daemon may take a while to answer.
+    this.update();
+    await done;
   }
 
   private async switchModel(): Promise<void> {

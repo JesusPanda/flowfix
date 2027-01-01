@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 from pathlib import Path
@@ -163,6 +164,26 @@ def run_all_tests(arch: str = "mlm", model: str = "jhu-clsp/ettin-encoder-17m", 
     )
     assert fb3.status_code == 200 and fb3.json()["kind"] == "self_correction"
     print("[PASS] /feedback rejection split & self-correction learning")
+
+    # 6b. /feedback can also take it all back, one word at a time or everything
+    engine = client.app.state.flowfix.engine
+    assert client.get("/health").json()["can_forget"] is True
+    client.post("/feedback", json={"typed": "Hsrd", "suggested": "hard", "accepted": False, "error_type": "non_word"})
+    assert client.post("/correct", json={"doc_version": 1, "text_before": "it is ", "target_word": "hsrd"}).json()["action"] == "keep"
+    fb4 = client.post("/feedback", json={"forget": ["hsrd"]})
+    assert fb4.status_code == 200 and fb4.json()["kind"] == "forget"
+    assert not {"hsrd", "Hsrd"} & engine.personal_allowlist and ("hsrd", "hard") not in engine.rejected_pairs
+    assert client.post("/correct", json={"doc_version": 2, "text_before": "it is ", "target_word": "hsrd"}).json()["action"] == "replace"
+    assert "blorptastic" in engine.personal_allowlist and ("know", "now") in engine.rejected_pairs
+
+    assert client.post("/feedback", json={"forget": "some"}).status_code == 422
+    with client.websocket_connect("/ws", headers={"host": "127.0.0.1:8765"}) as ws:
+        ws.send_json({"id": 1, "type": "feedback", "payload": {"forget": "all"}})
+        assert ws.receive_json()["payload"] == {"ok": True, "kind": "forget"}
+    assert not engine.personal_allowlist and not engine.rejected_pairs and not engine.candidates.personal_confusions
+    saved = json.loads(client.app.state.flowfix.state_file.read_text(encoding="utf-8"))
+    assert saved["allowlist"] == [] and saved["rejected_pairs"] == [] and saved["personal_confusions"] == {}
+    print("[PASS] /feedback forgets single words and everything")
 
     # 7. /models endpoint & validation
     gm = client.get("/models")

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import manifest from "../static/manifest.json";
 import { DAEMON_URL } from "../src/client";
 import { DEFAULT_SETTINGS, isSiteOn, normalizeSettings, siteToggle } from "../src/config";
-import type { CorrectionReply, Status } from "../src/messages";
+import type { CorrectionReply, Forgotten, Status } from "../src/messages";
 import { startBackground } from "../src/router";
 
 const ID = "edoihophemphcpaplfnflimocdnfmjom";
@@ -343,6 +343,40 @@ describe("stored state", () => {
       realWordThreshold: 1,
       delayedWords: 2,
     });
+  });
+});
+
+describe("forgetting", () => {
+  const forget = (r: ReturnType<typeof rig>, what: unknown) => r.send<Forgotten>({ type: "forget", what }, POPUP);
+
+  it("takes a word off the list and out of the daemon", async () => {
+    const r = rig();
+    r.answers["/health"] = () => r.json({ ...HEALTH, can_forget: true });
+    for (const word of ["hsrd", "itts"]) await r.send({ type: "rejected", word });
+    expect(await forget(r, ["hsrd"])).toMatchObject({ settings: { rejectedWords: ["itts"] }, outcome: "done" });
+    expect(r.paths("/feedback").map((c) => c.body)).toEqual([{ forget: ["hsrd"] }]);
+    expect(r.local.data.forgottenAt).toBeUndefined();
+    expect(await forget(r, "all")).toMatchObject({ settings: { rejectedWords: [] }, outcome: "done" });
+    expect(r.paths("/feedback").at(-1)!.body).toEqual({ forget: "all" });
+    expect(r.local.data.forgottenAt).toBeTypeOf("number");
+  });
+
+  it("says so when the daemon is too old or not running", async () => {
+    const r = rig();
+    expect((await forget(r, "all")).outcome).toBe("unsupported");
+    expect(r.paths("/feedback")).toHaveLength(0);
+    const off = rig();
+    off.answers["/health"] = () => Promise.reject(new TypeError("Failed to fetch"));
+    expect((await forget(off, "all")).outcome).toBe("later");
+    expect(off.session.data.feedback).toEqual([{ forget: "all" }]);
+  });
+
+  it("is not available to pages", async () => {
+    const r = rig();
+    r.answers["/health"] = () => r.json({ ...HEALTH, can_forget: true });
+    await r.send({ type: "forget", what: "all" });
+    await r.send({ type: "feedback", item: { forget: "all" } });
+    expect(r.paths("/feedback")).toHaveLength(0);
   });
 });
 

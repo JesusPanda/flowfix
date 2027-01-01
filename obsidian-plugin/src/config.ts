@@ -15,6 +15,8 @@ export interface FlowFixSettings {
   properNameThreshold: number;
   highlightFixes: boolean;
   syncVault: boolean;
+  /** Remember undone fixes and hand-corrected typos. Off, an undone fix only stays undone where it is. */
+  learnFromEdits: boolean;
   /** One word per line or comma-separated. */
   ignoreList: string;
   /** Words the user rejected a non-word fix for. */
@@ -39,6 +41,7 @@ export const DEFAULT_SETTINGS: FlowFixSettings = {
   properNameThreshold: 0.97,
   highlightFixes: true,
   syncVault: true,
+  learnFromEdits: true,
   ignoreList: "",
   rejectedWords: [],
   autoUpdateUI: true,

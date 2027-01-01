@@ -190,7 +190,8 @@ class FlowFixView {
   ): void {
     // Allow non-word fixes if the retyped word is still misspelled, but never swap a valid real word.
     this.markRetyped(pair);
-    if (!this.host.settings.enabled || !isLearnable(pair.before, pair.after)) return;
+    const { enabled, learnFromEdits } = this.host.settings;
+    if (!enabled || !learnFromEdits || !isLearnable(pair.before, pair.after)) return;
     const line = doc.lineAt(pair.from);
     const inline = inlineProtectedRanges(line.text);
     if (lineContext(doc, line.number).protected || overlaps(inline, pair.from - line.from, pair.to - line.from)) return;
@@ -458,6 +459,10 @@ class FlowFixView {
 
   private reject(fix: Fix, range: Range): void {
     this.settle(range);
+    if (!this.host.settings.learnFromEdits) {
+      this.host.onRejected(fix.original, false);
+      return;
+    }
     const isNew = this.host.memory.reject(fix.original, fix.replacement, fix.errorType);
     this.host.onRejected(fix.original, isNew);
     this.host.daemon.feedback({

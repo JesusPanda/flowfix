@@ -16,6 +16,8 @@ Copy `main.js`, `manifest.json` and `styles.css` to `<vault>/.obsidian/plugins/f
 
 - Finish a word with Space or punctuation and it is checked. Up to three earlier words are checked again as you go on.
 - Press **Backspace** right after a fix to get your word back. FlowFix will not change it again.
+- Turn off **Learn from my edits** in the settings to stop FlowFix from remembering what you undo or retype. Backspace still takes a fix back.
+- **Forget everything** clears what was learned, in the plugin and in the daemon. The ✕ next to a word does it for that word.
 - **Ctrl/Cmd+Z**, the **Undo last fix** command, and hovering over a fixed word also undo.
 - The status bar shows the connection, model, latency and number of fixes. Click it to turn FlowFix on or off.
 

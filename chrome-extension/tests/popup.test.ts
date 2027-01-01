@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { normalizeSettings } from "../src/config";
 import type { DaemonState, PopupMessage } from "../src/messages";
-import type { InstallOutcome, ModelsResponse, ModelTier, SelectOutcome, UpdatesResponse } from "../src/shared";
+import type { ForgetOutcome, InstallOutcome, ModelsResponse, ModelTier, SelectOutcome, UpdatesResponse } from "../src/shared";
 
 const html = readFileSync("static/popup.html", "utf8");
 const $ = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
@@ -26,6 +26,7 @@ let select: () => SelectOutcome;
 let found: UpdatesResponse | null;
 let install: () => InstallOutcome | null;
 let stored: object;
+let forgotten: ForgetOutcome = "done";
 function updates(ui: string, model: string, runs = "models-v1"): UpdatesResponse {
   const rest = { published_at: null, release_notes: "" };
   return {
@@ -65,6 +66,10 @@ beforeEach(() => {
         if (message.type === "select-model") return select();
         if (message.type === "get-updates") return found;
         if (message.type === "install-update") return install();
+        if (message.type === "forget") {
+          const rejectedWords = message.what === "all" ? [] : normalizeSettings(stored).rejectedWords.filter((w) => !message.what.includes(w));
+          return { settings: (stored = normalizeSettings({ ...stored, rejectedWords })), outcome: forgotten };
+        }
         if (message.type === "update-settings") return (stored = normalizeSettings({ ...stored, ...message.patch }));
         return { state, health: { model: current?.active_tier ?? "", device: "cpu" }, latencyMs: null, fixCount: 0 };
       },
@@ -208,4 +213,28 @@ it("offers no installs while the daemon refuses this extension", async () => {
   found = updates("0.1.1", "models-v2");
   await open();
   expect([updateRow("UI").enabled, updateRow("Model").enabled]).toEqual([false, false]);
+});
+
+it("forgets one word at once, and everything after a second press", async () => {
+  stored = { rejectedWords: ["hsrd", "itts"] };
+  await open();
+  const words = () => [...$("keptWords").children].map((li) => li.firstChild!.textContent);
+  expect(words()).toEqual(["hsrd", "itts"]);
+  $("keptWords").querySelector("button")!.click();
+  await tick();
+  expect(sent).toContainEqual({ type: "forget", what: ["hsrd"] });
+  expect(words()).toEqual(["itts"]);
+  expect($("forgetNote").hidden).toBe(true);
+
+  $("forgetAll").click();
+  await tick(5000);
+  $("forgetAll").click();
+  await tick();
+  expect(count("forget")).toBe(1);
+  forgotten = "unsupported";
+  $("forgetAll").click();
+  await tick();
+  expect(sent).toContainEqual({ type: "forget", what: "all" });
+  expect(words()).toEqual([]);
+  expect($("forgetNote").textContent).toContain("older version");
 });

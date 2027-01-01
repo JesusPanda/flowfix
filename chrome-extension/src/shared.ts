@@ -15,6 +15,7 @@ export {
 } from "../../obsidian-plugin/src/models";
 export {
   errorTypeOf,
+  forgetProblem,
   type BatchRequest,
   type BatchResponse,
   type CorrectRequest,
@@ -22,6 +23,8 @@ export {
   type Decision,
   type ErrorType,
   type Feedback,
+  type Forget,
+  type ForgetOutcome,
   type HealthResponse,
   type InstallTarget,
   type ModelsResponse,

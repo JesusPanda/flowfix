@@ -5,6 +5,8 @@ import {
   readSelection,
   readUpdates,
   type Feedback,
+  type Forget,
+  type ForgetOutcome,
   type HealthResponse,
   type InstallOutcome,
   type InstallTarget,
@@ -29,6 +31,8 @@ const HEALTH_INTERVAL_MS = 30_000;
 const MIN_BACKOFF_MS = 2_000;
 const MAX_BACKOFF_MS = 30_000;
 const MAX_QUEUED_FEEDBACK = 100;
+
+type QueueItem = Feedback | Forget;
 
 /** Survives the service worker being stopped, but not the browser being closed. */
 export interface SessionStore {
@@ -93,7 +97,15 @@ export class DaemonClient implements ModelsApi {
     return this.checking;
   }
 
-  async feedback(item: Feedback): Promise<void> {
+  async forget(what: Forget["forget"]): Promise<ForgetOutcome> {
+    // Chrome may just have restarted the worker, which then knows nothing about the daemon.
+    if (!this.health) await this.check();
+    if (this.health && !this.health.can_forget) return "unsupported";
+    await this.feedback({ forget: what });
+    return this.state === "online" ? "done" : "later";
+  }
+
+  async feedback(item: Feedback | Forget): Promise<void> {
     await this.withQueue((queue) => [...queue, item].slice(-MAX_QUEUED_FEEDBACK));
     if (Date.now() >= this.retryAt) await this.flushFeedback();
   }
@@ -204,9 +216,9 @@ export class DaemonClient implements ModelsApi {
   }
 
   /** Runs one queue change at a time, so an item added during a flush is not lost. */
-  private withQueue(change: (queue: Feedback[]) => Feedback[] | Promise<Feedback[]>): Promise<void> {
+  private withQueue(change: (queue: QueueItem[]) => QueueItem[] | Promise<QueueItem[]>): Promise<void> {
     const run = this.queueLock.then(async () => {
-      const before = await this.store.get<Feedback[]>("feedback", []);
+      const before = await this.store.get<QueueItem[]>("feedback", []);
       const after = await change(before);
       if (after !== before) await this.store.set("feedback", after);
     });
