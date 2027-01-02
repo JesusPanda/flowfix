@@ -6,6 +6,7 @@ export interface Word extends Range {
 
 const WORD = /[\p{L}\p{M}]+(?:['’][\p{L}\p{M}]+)*/gu;
 export const isWordChar = (ch: string | undefined): boolean => ch !== undefined && /[\p{L}\p{M}\p{N}'’]/u.test(ch);
+export const hasWord = (text: string): boolean => /[\p{L}\p{N}]/u.test(text);
 
 export function wordsIn(line: string): Word[] {
   return Array.from(line.matchAll(WORD), (m) => ({ from: m.index, to: m.index + m[0].length, text: m[0] }));

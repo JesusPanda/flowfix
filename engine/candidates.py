@@ -329,6 +329,9 @@ class _FastOSA(AbstractDistanceComparer):
 _CACHE_SIZE = 4096
 _POOL_CACHE_SIZE = 256
 
+# From this length on, a word has room for several slips and still points at one word ("missundestedating").
+LONG_WORD = 9
+
 
 @dataclass(frozen=True)
 class Candidate:
@@ -373,6 +376,11 @@ class CandidateGenerator:
                     if self.word_freq.get(w, 0) < cnt_i:
                         self.word_freq[w] = cnt_i
                         suggestable[w] = suggestable.get(w, 0) + cnt_i
+
+        # Real words too rare to suggest, which only need to be left alone ("storylines", "extracellular")
+        valid_path = Path(__file__).parent / "valid_words.txt"
+        valid = valid_path.read_text(encoding="utf-8").split() if valid_path.exists() else []
+        self.valid_words = CompactCounts((w, 1) for w in valid)
 
         self.symspell = CompactSymSpell(
             suggestable,
@@ -482,8 +490,9 @@ class CandidateGenerator:
         pool = self._pool_cache.get(key)
         if pool is None:
             ranks: List[int] = []
+            span = 3 if len(low) >= LONG_WORD else 2
             for ch in {first, second}:
-                for length in range(max(3, len(low) - 2), len(low) + 3):
+                for length in range(max(3, len(low) - span), len(low) + span + 1):
                     ranks += self._rank_buckets.get((ch, length), ())
             ranks.sort()
             pool = self._pool_cache[key] = [self.top_vocab[r] for r in ranks]
@@ -502,12 +511,12 @@ class CandidateGenerator:
 
     def is_known_word(self, word: str) -> bool:
         low = word.lower()
-        if self._in_dict(low):
+        if self._in_dict(low) or self.valid_words.get(low):
             return True
         if low in self.vault_lower_map:
             return True
         # Possessive "'s"
-        if low.endswith("'s") and self._in_dict(low[:-2]):
+        if low.endswith("'s") and (self._in_dict(low[:-2]) or self.valid_words.get(low[:-2])):
             return True
         # Valid hyphenated compounds (e.g. "follow-up", "real-word", "co-authored", "on-call", "read-only")
         if "-" in low:
@@ -678,7 +687,7 @@ class CandidateGenerator:
                     low,
                     pool,
                     scorer=fuzz.ratio,
-                    limit=8,
+                    limit=16 if len(low) >= LONG_WORD else 8,
                     score_cutoff=62.0,
                 )
                 for match_word, _score, _idx in fuzzy_hits:

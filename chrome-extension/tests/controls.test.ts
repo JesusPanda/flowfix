@@ -251,10 +251,25 @@ describe("Backspace", () => {
     expect(value(el)).toBe("the the the ");
   });
 
-  it("keeps a rejected real word fixable elsewhere", async () => {
-    const { daemon, rejected, memory } = mount(AREA);
+  it("leaves a late fix to an earlier word alone", async () => {
+    const { el, daemon, rejected } = mount(AREA);
     daemon.batch.world = decide("word", { error_type: "real_word" });
     await type("a world document ");
+    await tick(200);
+    expect(value(el)).toBe("a word document ");
+    for (let i = 0; i < 4; i++) {
+      expect(backspace()).toBe(true);
+      await tick(30);
+    }
+    expect(value(el)).toBe("a word docum");
+    expect(rejected).toEqual([]);
+    expect(daemon.sent).toEqual([]);
+  });
+
+  it("keeps a rejected real word fixable elsewhere", async () => {
+    const { daemon, rejected, memory } = mount(AREA);
+    daemon.single.world = decide("word", { error_type: "real_word" });
+    await type("a world ");
     await tick(200);
     backspace();
     await tick(10);

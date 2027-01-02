@@ -1,6 +1,6 @@
 {
   "name": "flowfix",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Local, context-aware typo and real-word auto-correction for Obsidian.",
   "private": true,
   "main": "main.js",

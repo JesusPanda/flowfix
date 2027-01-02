@@ -6,6 +6,7 @@ import math
 import re
 import time
 from dataclasses import dataclass, field
+from os.path import commonprefix
 from typing import Collection, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 from engine.candidates import Candidate, CandidateGenerator
@@ -29,6 +30,9 @@ class EngineConfig:
     # Minimum score margin over keeping original for REAL WORDS (strict to avoid false fixes!)
     # Note: candidates already pay ~2.0-2.5 channel edit penalty, so margin 3.2 means >= ~5.3 log-prob (~200x) context win!
     real_word_margin: float = 3.2
+    # How much of its lead a long non-word gives up when it clearly points at one word (see `_points_at_one_word`).
+    # The more slips, the less likely the scorers find the typo, but 5 slips in 17 letters still leave only one reading.
+    long_word_allowance: float = 4.0
     # Extra margin required to replace a capitalized real word
     cap_real_word_extra_margin: float = 2.0
     # Max weighted edit distance allowed for a REAL-WORD replacement
@@ -77,6 +81,22 @@ class _AnyOf:
 
     def __contains__(self, word: str) -> bool:
         return any(word in s for s in self.sets)
+
+
+def _points_at_one_word(typed: str, ranked: Sequence[Tuple[Candidate, float]]) -> bool:
+    """Whether a long non-word is a mangled spelling of the top candidate, rather than a rare word of its own.
+
+    Tuned on human misspellings against valid but unlisted words from Wikipedia, for all three model sizes.
+    """
+    if len(typed) < 10 or not ranked:
+        return False
+    best, score = ranked[0]
+    if " " in best.word or best.edit_dist > 0.35 * max(len(typed), len(best.word)):
+        return False
+    if len(ranked) > 1 and score - ranked[1][1] < 4.0:
+        return False
+    # Another ending on the same word ("cytogenetic", "cytogenetics") is usually a word too
+    return len(commonprefix((typed, best.word))) < min(len(typed), len(best.word)) - 2
 
 
 class FlowFixEngine:
@@ -372,6 +392,10 @@ class FlowFixEngine:
             combined.append((c, total))
 
         combined.sort(key=lambda pair: pair[1], reverse=True)
+        if not is_known and _points_at_one_word(t_low, [p for p in combined if not p[0].is_original]):
+            orig_score -= self.config.long_word_allowance
+            combined = [(c, orig_score if c.is_original else score) for c, score in combined]
+            combined.sort(key=lambda pair: pair[1], reverse=True)
         best_cand, best_score = combined[0]
         top_list = [(c.word, round(sc, 3)) for c, sc in combined[:5]]
 

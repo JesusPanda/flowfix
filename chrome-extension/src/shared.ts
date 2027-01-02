@@ -44,4 +44,4 @@ export {
   type InstallOutcome,
 } from "../../obsidian-plugin/src/updates";
 export { extractSingle, extractTrailing, type GuardOptions, type Target } from "../../obsidian-plugin/src/window";
-export { guardWord, isWordChar, wordsIn } from "../../obsidian-plugin/src/words";
+export { guardWord, hasWord, isWordChar, wordsIn } from "../../obsidian-plugin/src/words";

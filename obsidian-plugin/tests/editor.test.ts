@@ -303,10 +303,19 @@ describe("undo", () => {
     await settle();
     expect(text()).toBe("I saw teh teh cat ");
   });
-  it("undoes a delayed fix, without banning the word elsewhere", async () => {
+  it("Backspace leaves a late fix to an earlier word alone", async () => {
     await type("a world document ");
     await wait(100);
-    await backspace();
+    expect(text()).toBe("a word document ");
+    await backspace(4);
+    expect(text()).toBe("a word docum");
+    expect(daemon.sent).toEqual([]);
+    expect(saved).toEqual([]);
+  });
+  it("Ctrl+Z undoes a delayed fix, without banning the word elsewhere", async () => {
+    await type("a world document ");
+    await wait(100);
+    undo(view);
     expect(text()).toBe("a world document ");
     expect(daemon.sent[0]).toMatchObject({ typed: "world", suggested: "word", error_type: "real_word" });
     expect(saved).toEqual([]);
