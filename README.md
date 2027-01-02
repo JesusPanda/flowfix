@@ -25,13 +25,14 @@ You don't need to keep all three models on disk. Switch tiers anytime from **Obs
 
 ## Repository Layout
 
-- `engine/` — Autocorrect engine, Two-Tower ranker, training script, and FastAPI daemon (`guards.py`, `candidates.py`, `italian.py`, `compact.py`, `scorers.py`, `two_tower.py`, `corrector.py`, `daemon.py`, `noise_generator.py`, `train_two_tower.py`)
-- `obsidian-plugin/` — CodeMirror 6 Obsidian plugin (`flowfix`, TypeScript + esbuild, 175 tests)
+- `engine/` — Autocorrect engine, Two-Tower ranker, training script, and FastAPI daemon (`guards.py`, `candidates.py`, `italian.py`, `compact.py`, `scorers.py`, `two_tower.py`, `corrector.py`, `daemon.py`, `updater.py`, `self_update.py`, `noise_generator.py`, `train_two_tower.py`)
+- `obsidian-plugin/` — CodeMirror 6 Obsidian plugin (`flowfix`, TypeScript + esbuild, 227 tests)
 - `chrome-extension/` — Manifest V3 Chrome extension (`dist/` ready to load unpacked)
 - `scripts/start-daemon.ps1` — PowerShell launcher with `-Tier small|medium|large`
 - `scripts/profile-memory.py` — Shows what the daemon's memory goes to and how fast corrections are (`--device mps|cpu|cuda:0`)
 - `tests/test_engine.py` — Model-independent engine tests (run these when trying a new model architecture)
 - `tests/test_daemon_protocol.py` — Daemon protocol & security middleware integration tests
+- `tests/test_self_update.py` — The daemon replacing its own code, and going back
 - `docs/`
   - [Benchmark Report](docs/benchmark-report.md) — Full 37-model RTX 5080 & RTX 3060 benchmark results
   - [Protocol v1 Spec](docs/protocol.md) — HTTP/WS API contract between clients and the local daemon
@@ -50,9 +51,24 @@ You don't need to keep all three models on disk. Switch tiers anytime from **Obs
 .\scripts\start-daemon.ps1 -Tier large
 ```
 
+#### Updates
+
+From 0.1.6 on, the daemon updates itself. It looks for a release a minute after it starts and every 6 hours, checks the download
+against the checksum GitHub lists, tries to start the new code next to the old, waits until you have not typed for 30 seconds,
+then swaps `engine/` and restarts. That takes a few seconds. If the new version cannot load its model or keeps ending early, the
+daemon goes back to the old one and skips that release. Models, the Python environment and what it learned are not touched.
+
+- **Git clones** are fast-forwarded to the release instead, and only on `master` without changes or commits of your own.
+- **New Python packages** are never installed by themselves. The daemon stays on its version and names the missing package.
+- **Status** is in **Settings → FlowFix → Updates → Daemon** in Obsidian, in the Chrome popup, and in `.update/log.txt`.
+- **To turn it off**, start the daemon with `--no-self-update` or set `FLOWFIX_SELF_UPDATE=0`.
+
+A daemon older than 0.1.6 has to be replaced once by hand: `git pull` in a clone, or else unzip `flowfix-daemon.zip` from the
+[releases](https://github.com/JesusPanda/flowfix/releases) over its folder. Then restart it.
+
 ### 2. Automated GitHub Builds & Releases
 
-Every push to `master` runs [`.github/workflows/build-and-release.yml`](.github/workflows/build-and-release.yml) to build and test both the **Obsidian plugin** (220 tests) and the **Chrome MV3 extension** (169 tests), uploading downloadable bundles as workflow artifacts. Tagging `v*` (or running the workflow manually with `create_release=true`) publishes `flowfix-obsidian-plugin.zip`, BRAT-compatible `main.js`/`manifest.json`/`styles.css`, and `flowfix-chrome-extension.zip` directly to GitHub Releases.
+Every push to `master` runs [`.github/workflows/build-and-release.yml`](.github/workflows/build-and-release.yml) to build and test both the **Obsidian plugin** (227 tests) and the **Chrome MV3 extension** (180 tests), uploading downloadable bundles as workflow artifacts. Tagging `v*` (or running the workflow manually with `create_release=true`) publishes `flowfix-obsidian-plugin.zip`, BRAT-compatible `main.js`/`manifest.json`/`styles.css`, `flowfix-chrome-extension.zip`, and the daemon's code as `flowfix-daemon.zip` directly to GitHub Releases.
 
 ### 3. Retrain Any Tier (with Teacher-Filtered KD & INT8 Export)
 
@@ -65,13 +81,16 @@ Every push to `master` runs [`.github/workflows/build-and-release.yml`](.github/
 ### 4. Tests
 
 ```powershell
+# The daemon's updates of its own code (no network, no checkpoint)
+.venv\Scripts\python.exe tests\test_self_update.py
+
 # Engine tests: candidates, window logic, split/merge, INT8 safetensors, masked-LM runner (no checkpoint needed)
 .venv\Scripts\python.exe tests\test_engine.py
 
 # Daemon protocol + security middleware tests
 .venv\Scripts\python.exe tests\test_daemon_protocol.py --arch two_tower --model checkpoints\flowfix-two-tower-ettin32m --device cuda:0
 
-# Obsidian plugin (220 tests) & Chrome extension (169 tests)
+# Obsidian plugin (227 tests) & Chrome extension (180 tests)
 cd obsidian-plugin && npm test
 cd chrome-extension && npm test
 ```

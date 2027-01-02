@@ -8,6 +8,7 @@ import json
 import os
 import secrets
 import sys
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
@@ -36,8 +37,10 @@ from engine.model_manager import (
 )
 from engine.scorers import BaseContextScorer, MLMScorer
 from engine.two_tower import TwoTowerScorer
+from engine.self_update import IDLE_SECONDS, SelfUpdater, restart
 from engine.updater import UpdateManager
 
+RESTART_TIER = "FLOWFIX_RESTART_TIER"  # Set for the process that takes over after an update
 PINNED_CHROME_ORIGIN = "chrome-extension://edoihophemphcpaplfnflimocdnfmjom"
 
 # ---------------------------------------------------------------------------
@@ -169,6 +172,7 @@ class DaemonState:
         trust_remote_code: bool = True,
         load_async: bool = False,
         root_dir: Path = ROOT,
+        self_update: bool = False,
     ) -> None:
         self.root_dir = root_dir
         self.model_id = model_id
@@ -193,11 +197,24 @@ class DaemonState:
         self.switch_lock = threading.Lock()
         self.switching = False
         self.vault_snapshots: Dict[str, VaultVocab] = {}
+        self.last_used = 0.0
+        self.self_updater = SelfUpdater(root_dir, self.updater, __version__, enabled=self_update, is_idle=self._is_idle, restart=self._restart)
 
         if load_async:
             threading.Thread(target=self._load_initial, daemon=True).start()
         else:
             self._load_initial()
+
+    def _is_idle(self) -> bool:
+        return not self.switching and time.monotonic() - self.last_used > IDLE_SECONDS
+
+    def _restart(self) -> None:
+        # The arguments name the model it was first started with, and the user may have switched since
+        if self.active_tier:
+            os.environ[RESTART_TIER] = self.active_tier
+        # Holding the lock, so that neither a correction nor saving what was learned is cut off
+        with self.lock:
+            restart()
 
     def _build_scorer(self, model_id: str, arch: str) -> Optional[BaseContextScorer]:
         if arch == "none":
@@ -510,6 +527,7 @@ def create_app(
     trust_remote_code: bool = True,
     load_async: bool = False,
     root_dir: Path = ROOT,
+    self_update: bool = False,
 ) -> FastAPI:
     device = resolve_device(device)
     st_file = state_file or (Path.home() / ".flowfix" / "personal_state.json")
@@ -531,6 +549,7 @@ def create_app(
         trust_remote_code=trust_remote_code,
         load_async=load_async,
         root_dir=root_dir,
+        self_update=self_update,
     )
 
     app = FastAPI(title="FlowFix Daemon", version=__version__)
@@ -575,6 +594,7 @@ def create_app(
     def _handle_correct(req: CorrectRequest) -> tuple[int, dict]:
         if state.engine is None or state.status != "ok":
             return 503, {"detail": "model loading"}
+        state.last_used = time.monotonic()
         with state.lock:
             dec = state.engine.correct_word(
                 text_before=req.text_before,
@@ -593,6 +613,7 @@ def create_app(
         if state.engine is None or state.status != "ok":
             return 503, {"detail": "model loading"}
         t0 = time.perf_counter()
+        state.last_used = time.monotonic()
         with state.lock:
             decisions = state.engine.correct_window(
                 text_before=req.text_before,
@@ -665,12 +686,15 @@ def create_app(
 
     @app.get("/updates")
     def check_updates(client_version: str = __version__, force: bool = False):
-        return state.updater.check_updates(
+        found = state.updater.check_updates(
             current_ui_version=client_version,
             current_model_version=state.model_version,
             active_tier=state.active_tier,
             force=force,
         )
+        if force:
+            state.self_updater.wake()
+        return {**found, "daemon": state.self_updater.describe()}
 
     @app.post("/updates/install")
     def install_update(req: UpdateInstallRequest):
@@ -784,7 +808,18 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=int(os.environ.get("FLOWFIX_PORT", "8765")))
     parser.add_argument("--state-file", default=str(default_state_file))
     parser.add_argument("--sync-load", action="store_true", help="Wait for model load before binding port")
+    parser.add_argument("--no-self-update", action="store_true", help="Never replace this code with a newer release")
+    parser.add_argument("--self-check", action="store_true", help="Load everything but the model, then exit. Run on a new version before it is used")
     args = parser.parse_args()
+    if args.self_check:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = create_app(model_id="none", architecture="none", device="cpu", port=args.port, state_file=Path(tmp) / "state.json")
+            if app.state.flowfix.status != "ok":
+                sys.exit(app.state.flowfix.error_msg)
+        return
+    self_update = not args.no_self_update and os.environ.get("FLOWFIX_SELF_UPDATE", "1") != "0"
+    SelfUpdater(ROOT, UpdateManager(), __version__).before_start()
+    restart_tier = os.environ.pop(RESTART_TIER, "")
 
     device = resolve_device(args.device)
     state_path = Path(args.state_file)
@@ -793,7 +828,7 @@ def main() -> None:
         model_id = args.model
         arch = args.arch
     else:
-        chosen_tier = args.tier or load_saved_tier(state_path, default="medium")
+        chosen_tier = restart_tier or args.tier or load_saved_tier(state_path, default="medium")
         tier_model, tier_arch = resolve_tier_runtime(chosen_tier)
         model_id = tier_model
         arch = args.arch or tier_arch
@@ -806,7 +841,10 @@ def main() -> None:
         state_file=state_path,
         active_tier=chosen_tier,
         load_async=not args.sync_load,
+        self_update=self_update,
     )
+    state = app.state.flowfix
+    state.self_updater.start(lambda: state.status)
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
 
 

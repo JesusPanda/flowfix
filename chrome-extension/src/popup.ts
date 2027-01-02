@@ -1,6 +1,7 @@
 import { DEFAULT_SETTINGS, isSiteOn, normalizeSettings, siteToggle, type Settings } from "./config";
 import type { Forgotten, PopupMessage, Status } from "./messages";
 import {
+  daemonStatus,
   forgetProblem,
   ModelSwitcher,
   TIERS,
@@ -60,6 +61,7 @@ const updates = new UpdateController(
 );
 /** Changes when the daemon comes, goes or loads another model. */
 let daemonKey = "";
+let daemonVersion: string | undefined;
 
 /** Settles once the last change is stored. */
 let saved: Promise<void> = Promise.resolve();
@@ -185,6 +187,9 @@ function renderUpdates(): void {
     button.disabled = !view.canInstall;
     button.textContent = view.busy ? "Updating…" : action;
   }
+  const daemon = $("daemonStatus");
+  const text = daemonStatus(updates.updates, daemonVersion);
+  if (daemon.textContent !== text) daemon.textContent = text;
   const check = $<HTMLButtonElement>("checkUpdates");
   check.disabled = updates.isChecking;
   check.textContent = updates.isChecking ? "Checking…" : "Check";
@@ -200,6 +205,7 @@ async function checkUpdates(force: boolean): Promise<void> {
 async function refreshStatus(recheck: boolean): Promise<void> {
   const status = await send<Status>({ type: "status", recheck });
   renderStatus(status);
+  daemonVersion = status?.health?.version;
   renderModel();
   renderUpdates();
   const key = JSON.stringify([status?.state, status?.health?.model, status?.health?.instance_id]);

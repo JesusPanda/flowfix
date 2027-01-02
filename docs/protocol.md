@@ -361,11 +361,18 @@ never force re-downloading models, and model updates never touch UI files:
     "update_available": false,
     "published_at": "2026-12-28T17:10:00Z",
     "release_notes": "Self-contained BF16 Small/Medium/Large model packs."
+  },
+  "daemon": {
+    "current_version": "0.1.6",
+    "latest_version": "0.1.7",
+    "update_available": true,
+    "note": "v0.1.7 installs when you stop typing"
   }
 }
 ```
 
-- Uses cached GitHub Releases metadata for 6 hours unless `force=true`.
+- Uses cached GitHub Releases metadata for 15 minutes unless `force=true`.
+- `daemon` is the daemon's own code, which it updates by itself from `flowfix-daemon.zip` in the `v*` releases, so there is nothing to install. `note` is optional and says what it is doing or what keeps it from updating. `force=true` also makes it look for a release now. Missing before 0.1.6, where the daemon has to be replaced by hand.
 - If GitHub is unreachable, returns `200` with `update_available: false` and an optional `error` string (never breaks typing).
 
 ### `POST /updates/install`
@@ -376,7 +383,7 @@ never force re-downloading models, and model updates never touch UI files:
 
 `target` is one of:
 - `"ui_obsidian"` — downloads `main.js`, `manifest.json`, `styles.css` from the latest `v*` release and returns them in `files` (`{ "main.js": "...", "manifest.json": "...", "styles.css": "..." }`) plus `version` and `tag`, so the Obsidian plugin writes them safely into its own plugin folder via `app.vault.adapter.write` (works on macOS and Windows with zero arbitrary daemon disk writes) and never touches models.
-- `"ui_chrome"` — downloads `flowfix-chrome-extension.zip` from the latest `v*` release and extracts it into the repo's `chrome-extension/dist/` folder (returns `{ ok: true, target: "ui_chrome", version, tag, reload_required: true }`), so Chrome can call `chrome.runtime.reload()` without touching models.
+- `"ui_chrome"` — downloads `flowfix-chrome-extension.zip` from the latest `v*` release into every folder a browser on this computer loaded FlowFix from, found through the extension's entry in the browser profiles and recognized by the `key` in its manifest. If there is none, it uses the repo's `chrome-extension/dist/`. Returns `{ ok: true, target: "ui_chrome", version, tag, reload_required: true, dist_dir }`. The extension compares the version in its own `manifest.json` on disk before it calls `chrome.runtime.reload()`, because an older daemon always writes to `chrome-extension/dist/`.
 - `"model"` — downloads ONLY the currently active model tier (`small` / `medium` / `large`) from the latest `models-v*` release, hot-swaps onto the GPU, deletes any other unused checkpoints, and updates the persisted `model_version` (may return `202` and report progress via `GET /models`, identical to `POST /models/select`).
 
 ## 7. `WS /ws` (optional, reserved)

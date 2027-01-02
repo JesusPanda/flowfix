@@ -100,6 +100,18 @@ jobs:
       - name: Syntax & guard checks
         run: |
           python -m py_compile engine/*.py tests/*.py
+          python tests/test_self_update.py
+
+      # The daemon updates itself from this (engine/self_update.py)
+      - name: Package daemon code
+        run: |
+          git archive --format=zip --output=flowfix-daemon.zip HEAD engine
+
+      - name: Upload daemon artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flowfix-daemon
+          path: flowfix-daemon.zip
 
   release:
     name: Publish GitHub Release Assets

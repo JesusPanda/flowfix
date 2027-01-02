@@ -151,6 +151,8 @@ export interface UpdateInfo {
   update_available: boolean;
   published_at: string | null;
   release_notes: string;
+  /** Added by the Chrome extension's worker for its popup: why its own last try to install this failed. */
+  install_error?: string;
 }
 
 export interface UpdatesResponse {
@@ -159,6 +161,14 @@ export interface UpdatesResponse {
   error?: string;
   ui: UpdateInfo;
   models: UpdateInfo & { active_tier: ModelTier };
+  /** The daemon's own code, which it updates by itself. Missing before 0.1.6, which could not. */
+  daemon?: {
+    current_version: string;
+    latest_version: string;
+    update_available: boolean;
+    /** What keeps it from updating, or what it is doing. */
+    note?: string;
+  };
 }
 
 export type InstallTarget = "ui_obsidian" | "ui_chrome" | "model";
@@ -170,6 +180,8 @@ export interface InstallReply {
   target: InstallTarget;
   tag: string;
   version: string;
+  /** Only for `ui_chrome`: where the new files went. */
+  dist_dir?: string;
   /** Only for `ui_obsidian`. */
   files?: Partial<Record<(typeof PLUGIN_FILES)[number], string>>;
   reload_required?: boolean;

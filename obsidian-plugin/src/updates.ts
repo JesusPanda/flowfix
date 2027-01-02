@@ -8,7 +8,7 @@ import type { InstallReply, InstallTarget, UpdateInfo, UpdatesResponse } from ".
 export type Channel = "ui" | "models";
 export const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
-/** The release each channel last tried to install. A broken release must not be installed over and over. */
+/** The release each channel last installed. One that changes nothing must not be installed over and over. */
 export type Attempts = Partial<Record<Channel, string>>;
 
 export type InstallOutcome =
@@ -51,6 +51,17 @@ export function readUpdates(status: number, json: unknown): UpdatesResponse | nu
   const reply = json as UpdatesResponse | null;
   const valid = (info: UpdateInfo | undefined): boolean => typeof info?.latest_tag === "string" && typeof info.update_available === "boolean";
   return status === 200 && valid(reply?.ui) && valid(reply?.models) ? reply : null;
+}
+
+/** The daemon updates itself, so there is nothing to press. `version` is what its health check reports. */
+export function daemonStatus(updates: UpdatesResponse | null, version: string | undefined): string {
+  const daemon = updates?.daemon;
+  const current = daemon?.current_version ?? version;
+  if (!current) return "Not running";
+  if (!updates) return `v${current}`;
+  if (!daemon) return `v${current} (too old to update itself, replace it once by hand)`;
+  if (daemon.note) return `v${current} (${daemon.note})`;
+  return `v${current} (${daemon.update_available ? `v${daemon.latest_version} installs by itself soon` : "up to date"})`;
 }
 
 export function readInstall(target: InstallTarget, status: number, json: unknown): InstallOutcome {
@@ -128,10 +139,10 @@ export class UpdateController {
       await this.host.saveAttempts({ ...attempts });
     }
     const outcome = await this.host.install(channel);
-    if (outcome.kind === "busy" && tag) {
-      // The daemon never tried this release, so the next check may.
-      attempts[channel] = before;
-      await this.host.saveAttempts({ ...attempts });
+    if ((outcome.kind === "busy" || outcome.kind === "failed") && tag) {
+      // Nothing was installed. After a failure, try again when this program next starts, not at every check.
+      await this.host.saveAttempts({ ...attempts, [channel]: before });
+      if (outcome.kind === "busy") attempts[channel] = before;
     }
     return outcome;
   }
@@ -144,7 +155,7 @@ export class UpdateController {
     const available = info?.update_available ?? false;
     const current = channel === "ui" ? `v${this.host.version}` : (info?.current_version ?? "");
     const latest = channel === "ui" ? `v${info?.latest_version.replace(/^v/, "")}` : info?.latest_version;
-    const error = this.errors[channel];
+    const error = this.errors[channel] ?? info?.install_error;
     const base = { available, busy, isError: false, canInstall: available && !busy && !model?.busy && !blocked };
     const noted = (note: string): string => (current ? `${current} (${note})` : note[0]!.toUpperCase() + note.slice(1));
 
@@ -153,6 +164,11 @@ export class UpdateController {
     if (available) return { ...base, isError: !!error, status: `Update available: ${latest}${error ? `. The last try failed: ${error}` : ""}` };
     if (this.updates?.error) return { ...base, status: noted("could not check for updates") };
     return { ...base, status: noted("up to date") };
+  }
+
+  /** Why the last try to install this channel failed. */
+  error(channel: Channel): string | undefined {
+    return this.errors[channel];
   }
 
   get isChecking(): boolean {

@@ -85,4 +85,9 @@ async function start(): Promise<void> {
   });
 }
 
-void start();
+// After an update the worker adds this script to open tabs, where Chrome may just have done the same.
+const scope = globalThis as { flowfixStarted?: boolean };
+if (!scope.flowfixStarted) {
+  scope.flowfixStarted = true;
+  void start();
+}
