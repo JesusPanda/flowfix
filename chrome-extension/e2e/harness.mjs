@@ -64,7 +64,7 @@ async function startDaemon() {
   const currentUi = JSON.parse(await readFile(join(here, "../dist/manifest.json"), "utf8")).version;
   const parts = currentUi.split(".").map(Number);
   const nextUi = `${parts[0] ?? 0}.${parts[1] ?? 1}.${(parts[2] ?? 0) + 1}`;
-  const daemon = { requests: [], allowed: EXTENSION_ORIGIN, delay: 5, models: { active: "medium", status: "ok", progress: "", freed_mb: 0 }, modelVersion: "models-v1", currentUi, nextUi, latest: { ui: currentUi, models: "models-v1" } };
+  const daemon = { requests: [], allowed: EXTENSION_ORIGIN, delay: 5, models: { active: "medium", status: "ok", progress: "", freed_mb: 0 }, modelVersion: "models-v1", currentUi, nextUi, latest: { ui: currentUi, models: "models-v1" }, wrongFolder: false };
   const update = (channel, current, latest) => ({ channel, current_version: current, latest_version: latest, latest_tag: channel === "ui" ? `v${latest}` : latest, update_available: current !== latest, published_at: null, release_notes: "" });
   const tier = (id, params_m, disk_mb) => {
     const active = id === daemon.models.active;
@@ -122,8 +122,8 @@ async function startDaemon() {
     }
     if (request.url === "/updates/install" && body.target === "ui_chrome") {
       const manifest = join(out, "extension", "manifest.json");
-      await writeFile(manifest, (await readFile(manifest, "utf8")).replace(/"version": "[^"]+"/, `"version": "${daemon.latest.ui}"`));
-      return reply(200, { ok: true, target: "ui_chrome", tag: `v${daemon.latest.ui}`, version: daemon.latest.ui, reload_required: true });
+      if (!daemon.wrongFolder) await writeFile(manifest, (await readFile(manifest, "utf8")).replace(/"version": "[^"]+"/, `"version": "${daemon.latest.ui}"`));
+      return reply(200, { ok: true, target: "ui_chrome", tag: `v${daemon.latest.ui}`, version: daemon.latest.ui, reload_required: true, dist_dir: "/daemon/chrome-extension/dist" });
     }
     if (request.url === "/correct") {
       return reply(200, { doc_version: body.doc_version, latency_ms: 1, ...decide(body.target_word, body.text_after, "space") });

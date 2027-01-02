@@ -306,12 +306,34 @@ await test("the popup updates the model without touching the UI", async (page) =
   assert.deepEqual(daemon.requests.filter((r) => r.method === "POST" && /install|select/.test(r.path)).map((r) => r.body), [{ target: "model" }]);
 });
 
+await test("the popup says so when the daemon updated another folder", async (page) => {
+  daemon.latest.ui = daemon.nextUi;
+  daemon.wrongFolder = true;
+  await page.setViewport({ width: 320, height: 700, deviceScaleFactor: 2 });
+  await page.goto(`${EXTENSION_ORIGIN}/popup.html`);
+  await page.waitForFunction(() => document.getElementById("updateUIStatus").textContent.includes("Chrome runs FlowFix from another folder"), { timeout: 6000 });
+  await page.screenshot({ path: join(out, "popup-wrong-folder.png"), fullPage: true });
+  await page.click("#updateUI");
+  await sleep(500);
+  assert.equal(await page.$eval("#updateUIStatus", (e) => e.textContent.includes("another folder")), true);
+  assert.ok(!page.isClosed(), "did not restart for nothing");
+  daemon.wrongFolder = false;
+});
+
 // Last, because it restarts the extension under every open page.
 await test("a new UI installs itself once, and the extension restarts with it", async (page) => {
+  const before = await browser.newPage();
+  await open(before, "textarea");
+  await type(before, "I saw teh ");
+  await expectText(before, "I saw the ");
   daemon.requests.length = 0;
   daemon.latest.ui = daemon.nextUi;
   const installs = () => daemon.requests.filter((r) => r.path === "/updates/install").map((r) => r.body);
   await page.goto(`${EXTENSION_ORIGIN}/popup.html`);
+  await page.bringToFront();
+  // The worker does not repeat an install that failed by itself, but a click does.
+  await page.waitForSelector("#updateUI:not([hidden]):not([disabled])", { timeout: 5000 });
+  await page.click("#updateUI");
   // The new worker reports its new version without being asked.
   for (let i = 0; i < 50 && !daemon.requests.some((r) => r.path.includes(`client_version=${daemon.nextUi}`)); i++) await sleep(100);
   assert.ok(page.isClosed(), "Chrome closes the pages of an extension that restarts");
@@ -326,6 +348,11 @@ await test("a new UI installs itself once, and the extension restarts with it", 
   await type(editor, "I saw teh ");
   await expectText(editor, "I saw the ");
   await editor.close();
+  await before.bringToFront();
+  await sleep(300);
+  await type(before, "and teh ");
+  await expectText(before, "I saw the and the ");
+  await before.close();
   assert.deepEqual(installs(), [{ target: "ui_chrome" }]);
 });
 }

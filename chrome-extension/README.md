@@ -15,9 +15,8 @@ computer and nowhere else.
 2. Open `chrome://extensions` and turn on **Developer mode**.
 3. Click **Load unpacked** and choose `chrome-extension/dist`.
 4. Start the daemon with `.\scripts\start-daemon.ps1`, then open the FlowFix popup. It should say **Online**.
-5. Reload tabs that were already open. Chrome only adds the extension to pages loaded after it.
 
-After a new build, press the reload arrow on the FlowFix card in `chrome://extensions` and reload your tabs.
+After a new build, press the reload arrow on the FlowFix card in `chrome://extensions`.
 
 ## What it does
 
@@ -32,8 +31,12 @@ and deletes the other models. The download goes on if you close the popup.
 
 **Updates** in the popup shows the extension and the model separately, and updating one never touches the other. New versions of the
 extension install by themselves; new models wait for **Update model** unless you turn on **Auto-update model**. FlowFix looks for
-updates when it connects to the daemon and every 6 hours, and installs a release by itself only once. The daemon puts the new
-files in `chrome-extension/dist`, so this works only if you loaded the extension from there. After an update, reload tabs that were already open.
+updates when it connects to the daemon and every 6 hours. **Daemon** shows the daemon's version; it updates itself.
+
+The daemon puts the new files into the folder you loaded the extension from, wherever that is. It reads the location from FlowFix's own
+entry in the profiles of Chrome, Edge, Brave, Chromium, Vivaldi and Arc. Keep that folder, and keep **Developer mode** on. If Chrome
+does not have it, the files go to `chrome-extension/dist` next to the daemon, and the popup says so. The extension restarts only
+once the new files are really there, and then keeps working in tabs that were already open. An install that failed is tried again later.
 
 It never reads password, email, address, number, payment or one-time-code fields, code editors, terminals, or
 anything with `spellcheck="false"`. In other fields it skips code, links, numbers, file names and full names.
@@ -59,7 +62,8 @@ Slate carry out themselves. If nobody takes it, `execCommand("insertText")` make
 ## The daemon
 
 Requests come from `chrome-extension://edoihophemphcpaplfnflimocdnfmjom`. The `key` in `static/manifest.json` keeps that ID the same on
-every computer. Chrome sends this `Origin` on every POST and leaves it out of `GET /health`.
+every computer. The extension may act on all sites, which it needs to restart in open tabs after an update, but its content security
+policy lets its worker and popup connect to the daemon only. Chrome sends this `Origin` on every POST and leaves it out of `GET /health`.
 
 ## Tests
 

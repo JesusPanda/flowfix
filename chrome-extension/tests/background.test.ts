@@ -16,8 +16,10 @@ function area() {
 }
 
 const MINUTES_6H = 360;
-/** `stored` and `version` are what a restarted worker would find. */
-function rig({ local = area(), version = "0.1.0", alarm = undefined as object | undefined } = {}) {
+/** `local` and `version` are what a restarted worker would find. `disk.version` is in the folder Chrome loaded. */
+function rig({ local = area(), version = "0.1.0", alarm = undefined as object | undefined, tabs = [] as object[] } = {}) {
+  const disk = { version };
+  const executeScript = vi.fn(async (_: unknown) => []);
   const session = area();
   const on: Record<string, (event?: any) => void> = {};
   const event = (name: string) => ({ addListener: (l: (event?: any) => void) => void (on[name] = l) });
@@ -41,8 +43,11 @@ function rig({ local = area(), version = "0.1.0", alarm = undefined as object | 
     },
     alarms: { get: async () => alarm, create: createAlarm, onAlarm: event("alarm") },
     storage: { local, session },
+    tabs: { query: async () => tabs },
+    scripting: { executeScript },
   } as unknown as typeof chrome;
   const fetcher = (async (url: string, init: RequestInit) => {
+    if (url === `chrome-extension://${ID}/manifest.json`) return json(disk);
     const path = url.slice(DAEMON_URL.length);
     calls.push({ method: init.method!, path, body: init.body ? JSON.parse(init.body as string) : null, init });
     return (answers[path] ?? answers[path.split("?")[0]!] ?? (() => json({ ok: true })))();
@@ -53,7 +58,7 @@ function rig({ local = area(), version = "0.1.0", alarm = undefined as object | 
       if (!listener(message, sender, resolve as (value: unknown) => void)) reject(new Error("not handled"));
     });
   const paths = (path: string) => calls.filter((c) => c.path === path || c.path.startsWith(`${path}?`));
-  return { local, session, calls, answers, json, send, paths, on, reload, createAlarm };
+  return { local, session, calls, answers, json, send, paths, on, reload, createAlarm, disk, executeScript };
 }
 
 beforeEach(() => void vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] }));
@@ -62,8 +67,10 @@ afterEach(() => void vi.useRealTimers());
 describe("manifest", () => {
   it("asks for little and only reaches the local daemon", () => {
     expect(manifest.manifest_version).toBe(3);
-    expect(manifest.permissions).toEqual(["storage", "activeTab", "alarms"]);
-    expect(manifest.host_permissions).toEqual([`${DAEMON_URL}/*`]);
+    expect(manifest.permissions).toEqual(["storage", "activeTab", "alarms", "scripting"]);
+    // Needed to put the script back into open tabs after an update. The policy still limits requests to the daemon.
+    expect(manifest.host_permissions).toEqual(["<all_urls>"]);
+    expect(manifest.content_security_policy.extension_pages).toContain(`connect-src 'self' ${DAEMON_URL};`);
     expect(manifest).not.toHaveProperty("externally_connectable");
     expect(manifest).not.toHaveProperty("web_accessible_resources");
   });
@@ -199,15 +206,17 @@ describe("updates", () => {
     ui: info("ui", "0.1.0", ui),
     models: { ...info("models", "models-v1", models), active_tier: "medium" },
   });
+  const INSTALLED = { ok: true, target: "ui_chrome", tag: "v0.1.1", version: "0.1.1", reload_required: true, dist_dir: "/daemon/dist" };
   const CHECK = { type: "get-updates", force: true };
   const targets = (r: ReturnType<typeof rig>) => r.paths("/updates/install").map((c) => c.body);
   function updateRig(found: object, options: Parameters<typeof rig>[0] = {}) {
     const r = rig(options);
     r.answers["/updates"] = () => r.json(found);
-    r.answers["/updates/install"] = () =>
-      targets(r).at(-1).target === "ui_chrome"
-        ? r.json({ ok: true, target: "ui_chrome", tag: "v0.1.1", version: "0.1.1", reload_required: true })
-        : r.json({ ok: true, active_tier: "medium", status: "downloading", progress: "Downloading" }, 202);
+    r.answers["/updates/install"] = () => {
+      if (targets(r).at(-1).target !== "ui_chrome") return r.json({ ok: true, active_tier: "medium", status: "downloading", progress: "Downloading" }, 202);
+      r.disk.version = "0.1.1";
+      return r.json(INSTALLED);
+    };
     return r;
   }
   const settle = () => vi.advanceTimersByTimeAsync(0);
@@ -233,7 +242,7 @@ describe("updates", () => {
     const first = updateRig(available("0.1.1"));
     await first.send(CHECK, POPUP);
     const second = updateRig(available("0.1.1"), { local: first.local });
-    second.on.installed!();
+    second.on.installed!({ reason: "update" });
     await settle();
     await second.send(CHECK, POPUP);
     expect(second.paths("/updates").length).toBeGreaterThan(0);
@@ -242,6 +251,53 @@ describe("updates", () => {
     const third = updateRig(available("0.1.2"), { local: first.local });
     await third.send(CHECK, POPUP);
     expect(targets(third)).toEqual([{ target: "ui_chrome" }]);
+  });
+
+  it("says so instead of reloading when the daemon updated another folder, and tries again after a restart", async () => {
+    const r = updateRig(available("0.1.1"));
+    r.answers["/updates/install"] = () => r.json(INSTALLED);
+    const shown = await r.send<any>(CHECK, POPUP);
+    expect(r.reload).not.toHaveBeenCalled();
+    expect(shown.ui.install_error).toContain("another folder than the one that was updated (/daemon/dist)");
+    await r.send(CHECK, POPUP);
+    expect(targets(r)).toHaveLength(1);
+
+    const next = updateRig(available("0.1.1"), { local: r.local });
+    await next.send(CHECK, POPUP);
+    expect(targets(next)).toHaveLength(1);
+    expect(next.reload).toHaveBeenCalledTimes(1);
+  });
+
+  it("starts using files that were replaced without it, once per version", async () => {
+    const r = updateRig(available("0.1.1"));
+    r.disk.version = "0.1.1";
+    r.on.startup!();
+    await settle();
+    expect(r.reload).toHaveBeenCalledTimes(1);
+    expect(targets(r)).toEqual([]);
+
+    const stuck = updateRig(available(), { local: r.local });
+    stuck.disk.version = "0.1.1";
+    await stuck.send(CHECK, POPUP);
+    expect(stuck.reload).not.toHaveBeenCalled();
+  });
+
+  it("believes the files when the daemon answers with an error after replacing them", async () => {
+    const r = updateRig(available("0.1.1"));
+    r.answers["/updates/install"] = () => ((r.disk.version = "0.1.1"), r.json({ detail: "late" }, 500));
+    await r.send(CHECK, POPUP);
+    expect(r.reload).toHaveBeenCalledTimes(1);
+  });
+
+  it("revives open tabs after an update", async () => {
+    const r = rig({ tabs: [{ id: 1 }, { id: 2, discarded: true }, { id: 3 }] });
+    r.executeScript.mockRejectedValueOnce(new Error("Cannot access a chrome:// URL"));
+    r.on.installed!({ reason: "update" });
+    await settle();
+    expect(r.executeScript.mock.calls.map(([call]) => call)).toEqual([1, 3].map((tabId) => ({ target: { tabId, allFrames: true }, files: ["content.js"] })));
+    r.on.installed!({ reason: "chrome_update" });
+    await settle();
+    expect(r.executeScript).toHaveBeenCalledTimes(2);
   });
 
   it("does not reload when the install failed", async () => {
@@ -295,7 +351,7 @@ describe("updates", () => {
     expect(r.createAlarm).toHaveBeenCalledWith("check-updates", { periodInMinutes: MINUTES_6H });
     r.on.startup!();
     await settle();
-    expect(r.paths("/updates").map((c) => c.path)).toEqual(["/updates?client_version=0.1.0&force=false"]);
+    expect(r.paths("/updates").map((c) => c.path)).toEqual(["/updates?client_version=0.1.0&force=true"]);
     await r.send({ type: "status", recheck: true }, POPUP);
     await settle();
     expect(r.paths("/updates")).toHaveLength(1);

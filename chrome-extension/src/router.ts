@@ -1,7 +1,7 @@
 import { DaemonClient, type SessionStore } from "./client";
 import { normalizeSettings, type Settings } from "./config";
 import type { Forgotten, PageMessage, PopupMessage, Status } from "./messages";
-import { CHECK_INTERVAL_MS, parseWordList, readAttempts, UpdateController } from "./shared";
+import { CHECK_INTERVAL_MS, parseWordList, readAttempts, UpdateController, type InstallOutcome, type UpdatesResponse } from "./shared";
 
 const VOCAB_DEBOUNCE_MS = 2000;
 const UPDATE_ALARM = "check-updates";
@@ -59,21 +59,70 @@ export function startBackground(api: typeof chrome, fetcher: typeof fetch): Daem
       getUpdates: (force) => client.getUpdates(version, force),
       install: async (channel) => {
         if (channel === "models") return client.installUpdate("model");
-        const outcome = await client.installUpdate("ui_chrome");
-        // The daemon has replaced the files on disk. In turn, so that no settings change is cut off.
-        if (outcome.kind === "done") await oneAtATime(async () => api.runtime.reload());
-        return outcome;
+        return finishInstall(await client.installUpdate("ui_chrome"));
       },
     },
     () => {},
   );
+
+  /** Chrome reads the files of an unpacked extension from disk each time, so this is what a restart would load. */
+  async function versionOnDisk(): Promise<string | null> {
+    try {
+      const response = await fetcher(api.runtime.getURL("manifest.json"), { cache: "no-store" });
+      const found = ((await response.json()) as { version?: unknown }).version;
+      return typeof found === "string" ? found : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** In turn, so that no settings change is cut off. */
+  const restart = (): Promise<void> => oneAtATime(async () => api.runtime.reload());
+
+  /** Believes the files, not the daemon: it may have written to a folder Chrome does not use, or answered too late. */
+  async function finishInstall(outcome: InstallOutcome): Promise<InstallOutcome> {
+    const found = await versionOnDisk();
+    if (found !== null && found !== version) {
+      await restart();
+      return { kind: "done", reply: { ok: true, target: "ui_chrome", tag: `v${found}`, version: found } };
+    }
+    if (outcome.kind !== "done") return outcome;
+    const folder = outcome.reply.dist_dir;
+    return {
+      kind: "failed",
+      message: `Chrome runs FlowFix from another folder than the one that was updated${folder ? ` (${folder})` : ""}. Update the daemon, or load FlowFix from that folder in chrome://extensions.`,
+    };
+  }
+
+  /** Somebody else replaced the files: a late download, another browser's update, or the user. */
+  async function useNewFiles(): Promise<boolean> {
+    if (!(await readSettings()).autoUpdateUI) return false;
+    const found = await versionOnDisk();
+    if (found === null || found === version) return false;
+    // Once per version, or a version Chrome will not load would restart us forever.
+    if ((await api.storage.local.get("restartedFor")).restartedFor === found) return false;
+    await api.storage.local.set({ restartedFor: found });
+    await restart();
+    return true;
+  }
+
+  /** Chrome adds content scripts only to pages that load from now on. The old ones in open tabs died with the old version. */
+  async function reviveTabs(): Promise<void> {
+    for (const { id, discarded } of await api.tabs.query({})) {
+      if (id === undefined || discarded) continue;
+      // Fails on pages that are off limits, such as chrome:// and the Web Store.
+      api.scripting.executeScript({ target: { tabId: id, allFrames: true }, files: ["content.js"] }).catch(() => {});
+    }
+  }
 
   /** The worker starts many times a day, so unless it is `due`, only a new daemon or a long pause leads to a check. */
   async function checkUpdates(due: boolean): Promise<void> {
     const instance = client.health?.instance_id ?? null;
     const last = await store.get<{ at: number; instance: string | null }>("updatesChecked", { at: 0, instance: null });
     if (!due && last.instance === instance && Date.now() - last.at < CHECK_INTERVAL_MS) return;
-    await updates.check();
+    if (await useNewFiles()) return;
+    // This is rare enough to always ask for the newest list. The daemon's copy may be hours old.
+    await updates.check(true);
     if (updates.updates) await store.set("updatesChecked", { at: Date.now(), instance });
   }
 
@@ -86,7 +135,10 @@ export function startBackground(api: typeof chrome, fetcher: typeof fetch): Daem
   });
   // Without a listener, Chrome would not start the worker on these events.
   api.runtime.onStartup.addListener(() => void client.check());
-  api.runtime.onInstalled.addListener(() => void client.check());
+  api.runtime.onInstalled.addListener(({ reason }) => {
+    if (reason === "install" || reason === "update") void reviveTabs();
+    void client.check();
+  });
 
   let vocabTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -131,8 +183,11 @@ export function startBackground(api: typeof chrome, fetcher: typeof fetch): Daem
     if (message.type === "models") return client.getModels();
     if (message.type === "select-model") return client.selectModel(message.tier, message.deleteOthers);
     if (message.type === "get-updates") {
+      if (await useNewFiles()) return null;
       await updates.check(message.force);
-      return updates.updates;
+      const found = updates.updates;
+      const installError = updates.error("ui");
+      return found && installError ? ({ ...found, ui: { ...found.ui, install_error: installError } } satisfies UpdatesResponse) : found;
     }
     if (message.type === "install-update") return updates.request(message.channel);
     if (message.type === "status") {

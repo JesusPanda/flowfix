@@ -26,7 +26,8 @@ you picked if needed and deletes the other models.
 
 **Settings → FlowFix → Updates** shows the plugin and the model separately, and updating one never touches the other. New versions of
 the plugin install by themselves; new models wait for **Update model** unless you turn on **Auto-update models**. FlowFix looks for
-updates when it connects to the daemon and every 6 hours, and installs a release by itself only once.
+updates when it connects to the daemon and every 6 hours, and installs a release by itself only once. **Daemon** shows the
+daemon's version; it updates itself.
 
 It never changes code, math, frontmatter, links, tags, HTML, numbers, full names, pasted text, or text you typed earlier.
 

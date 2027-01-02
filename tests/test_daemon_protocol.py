@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from engine import __version__
 from engine.daemon import create_app
 
 
@@ -202,6 +203,7 @@ def run_all_tests(arch: str = "mlm", model: str = "jhu-clsp/ettin-encoder-17m", 
     assert udata["ui"]["channel"] == "ui"
     assert udata["models"]["channel"] == "models"
     assert "update_available" in udata["ui"] and "update_available" in udata["models"]
+    assert udata["daemon"]["current_version"] == __version__ and udata["daemon"]["note"] == "automatic updates are off"
     assert client.post("/updates/install", json={"target": "invalid"}).status_code == 422
     print("[PASS] /updates dual-channel check (UI vs Models):", udata["ui"]["latest_tag"], "/", udata["models"]["latest_tag"])
     print("\nALL DAEMON PROTOCOL TESTS PASSED!")

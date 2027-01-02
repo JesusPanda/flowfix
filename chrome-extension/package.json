@@ -1,6 +1,6 @@
 {
   "name": "flowfix-chrome",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Local, context-aware typo and real-word auto-correction for text fields in Chrome.",
   "private": true,
   "type": "module",

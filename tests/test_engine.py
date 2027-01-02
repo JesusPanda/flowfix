@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import random
 import re
+import shutil
 import sys
+import tempfile
+import time
 from pathlib import Path
 from typing import Dict, List
 
@@ -14,6 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from engine import updater
 from engine.candidates import Candidate, CandidateGenerator, qwerty_sub_cost, weighted_damerau_levenshtein
 from engine.corrector import EngineConfig, FlowFixEngine
 from engine.scorers import BaseContextScorer, MaskedLMRunner, ScoreRequest
@@ -485,6 +490,52 @@ def test_italian_fixes() -> None:
 
     engine.record_rejection("sorela", "sorella", "non_word")
     assert fix("sorela") == "sorela"
+
+
+def test_chrome_update_reaches_the_folder_chrome_uses() -> None:
+    def extension(folder: Path, version: str, key: str = "K") -> Path:
+        folder.mkdir(parents=True)
+        (folder / "manifest.json").write_text(json.dumps({"key": key, "version": version}), encoding="utf-8")
+        (folder / "background.js").write_text(version, encoding="utf-8")
+        return folder
+
+    def profile(name: str, file: str, path: str) -> None:
+        (chrome / name).mkdir(parents=True)
+        entry = {"extensions": {"settings": {updater.CHROME_EXTENSION_ID: {"path": path}}}}
+        (chrome / name / file).write_text(json.dumps(entry), encoding="utf-8")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root, chrome = Path(tmp), Path(tmp) / "Chrome"
+        used, other = extension(root / "Unzipped here", "0.1.0"), extension(root / "other", "0.1.0", key="X")
+        (used / "notes.txt").write_text("mine", encoding="utf-8")
+        profile("Default", "Secure Preferences", str(used))
+        profile("Profile 1", "Preferences", str(other))  # Some other extension
+        profile("Profile 2", "Preferences", "relative/1.0_0")
+        profile("Profile 3", "Preferences", str(root / "gone"))
+        (chrome / "Broken").mkdir()
+        (chrome / "Broken" / "Preferences").write_text("{", encoding="utf-8")
+        assert updater.find_loaded_extension_dirs("K", [chrome, root / "no browser"]) == [used]
+
+        bundle = extension(root / "new", "0.1.1")
+        shutil.make_archive(str(root / "bundle"), "zip", bundle)
+        manager = updater.UpdateManager(root_dir=root / "daemon")
+        manager._cached_releases, manager._cached_at = [{"tag_name": "v0.1.1"}], time.time()
+        saved = updater._browser_data_dirs, updater._download_release_asset
+        updater._browser_data_dirs = lambda: [chrome]
+        updater._download_release_asset = lambda repo, tag, name, dst: shutil.copyfile(root / "bundle.zip", dst)
+        try:
+            reply = manager.install_chrome_ui_bundle()
+            assert (reply["version"], reply["dist_dir"]) == ("0.1.1", str(used))
+            assert (used / "background.js").read_text(encoding="utf-8") == "0.1.1"
+            assert sorted(f.name for f in used.iterdir()) == ["background.js", "manifest.json", "notes.txt"]
+            assert (other / "background.js").read_text(encoding="utf-8") == "0.1.0"
+            assert not (root / "daemon").exists()
+
+            # Chrome does not have it: the daemon's own folder, as a place to load it from
+            updater._browser_data_dirs = lambda: []
+            assert manager.install_chrome_ui_bundle()["dist_dir"] == str(root / "daemon" / "chrome-extension" / "dist")
+        finally:
+            updater._browser_data_dirs, updater._download_release_asset = saved
 
 
 if __name__ == "__main__":

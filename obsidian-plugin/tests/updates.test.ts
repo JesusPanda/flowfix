@@ -4,7 +4,7 @@ import FlowFixPlugin from "../src/main";
 import { normalizeSettings } from "../src/config";
 import { ModelSwitcher } from "../src/models";
 import type { ModelsResponse, UpdatesResponse } from "../src/protocol";
-import { CHECK_INTERVAL_MS, readInstall, readUpdates, UpdateController, type Attempts, type Channel, type InstallOutcome } from "../src/updates";
+import { CHECK_INTERVAL_MS, daemonStatus, readInstall, readUpdates, UpdateController, type Attempts, type Channel, type InstallOutcome } from "../src/updates";
 import * as stub from "./obsidian-stub";
 
 function found(ui = "0.1.0", models = "models-v1", running = "models-v1"): UpdatesResponse {
@@ -140,6 +140,16 @@ describe("loop protection", () => {
     expect(r.getUpdates).toHaveBeenCalledTimes(1);
   });
 
+  it("tries a failed install again after a restart, not at every check", async () => {
+    const r = rig();
+    r.state.updates = found("0.1.1");
+    r.outcomes.ui = () => ({ kind: "failed", message: "no network" });
+    await r.controller.check();
+    await r.controller.check();
+    expect(r.installed()).toEqual(["ui"]);
+    expect(r.state.stored.ui).toBeUndefined();
+  });
+
   it("tries again later if the daemon was busy with another model", async () => {
     const r = rig({ auto: { models: true } });
     r.state.updates = found("0.1.0", "models-v2");
@@ -191,6 +201,17 @@ it("reads replies strictly", () => {
   expect(readInstall("model", 409, {})).toEqual({ kind: "busy" });
   expect(readInstall("ui_chrome", 500, { detail: "boom" })).toEqual({ kind: "failed", message: "boom" });
   expect(readInstall("model", 404, {})).toMatchObject({ message: expect.stringContaining("cannot install updates") });
+});
+
+it("says what the daemon does about its own updates", () => {
+  const status = (daemon?: Partial<NonNullable<UpdatesResponse["daemon"]>>): string =>
+    daemonStatus({ ...found(), daemon: daemon && { current_version: "0.1.6", latest_version: "0.1.6", update_available: false, ...daemon } }, "0.1.5");
+  expect(daemonStatus(null, undefined)).toBe("Not running");
+  expect(daemonStatus(null, "0.1.6")).toBe("v0.1.6");
+  expect(status()).toBe("v0.1.5 (too old to update itself, replace it once by hand)");
+  expect(status({})).toBe("v0.1.6 (up to date)");
+  expect(status({ latest_version: "0.1.7", update_available: true })).toBe("v0.1.6 (v0.1.7 installs by itself soon)");
+  expect(status({ update_available: true, note: "automatic updates are off" })).toBe("v0.1.6 (automatic updates are off)");
 });
 
 it("repairs stored update settings", () => {
@@ -319,6 +340,7 @@ describe("in Obsidian", () => {
     const [ui, model] = [row("Software"), row("Model")];
     await vi.waitFor(() => expect(model.descEl.textContent).toBe("Update available: models-v2"));
     expect([ui.descEl.textContent, ui.buttonEl.disabled]).toEqual(["v0.1.0 (up to date)", true]);
+    expect(row("Daemon").descEl.textContent).toMatch(/^v1 \(too old to update itself/);
     expect([model.buttonEl.textContent, model.buttonEl.disabled]).toEqual(["Update model", false]);
     expect(posts()).toEqual([]);
 

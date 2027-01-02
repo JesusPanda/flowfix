@@ -2,7 +2,7 @@ import { Notice, PluginSettingTab, type Setting, type SettingDefinition, type Se
 import { DEFAULT_SETTINGS, isLoopbackUrl, type FlowFixSettings } from "./config";
 import type FlowFixPlugin from "./main";
 import { isTier, ModelSwitcher, TIERS } from "./models";
-import type { Channel } from "./updates";
+import { type Channel, daemonStatus } from "./updates";
 
 /** How long a second press still confirms. */
 const CONFIRM_MS = 4000;
@@ -103,6 +103,7 @@ export class FlowFixSettingTab extends PluginSettingTab {
           },
           { name: "Software", render: (setting) => this.renderUpdate(setting, "ui", "Update software") },
           { name: "Model", render: (setting) => this.renderUpdate(setting, "models", "Update model") },
+          { name: "Daemon", render: (setting) => this.renderDaemon(setting) },
           { name: "Check for updates", render: (setting) => this.renderCheck(setting) },
         ],
       },
@@ -254,6 +255,11 @@ export class FlowFixSettingTab extends PluginSettingTab {
       status.toggleClass("is-error", view.isError);
       paintButton();
     });
+  }
+
+  private renderDaemon(setting: Setting): () => void {
+    const { client, updates } = this.plugin;
+    return this.keepPainted(() => void setting.descEl.setText(daemonStatus(updates.updates, client.health?.version)));
   }
 
   private renderCheck(setting: Setting): () => void {

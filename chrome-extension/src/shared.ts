@@ -36,6 +36,7 @@ export {
 export { BackspaceLearner, isLearnable, TypingRun, type LearnedPair } from "../../obsidian-plugin/src/typing";
 export {
   CHECK_INTERVAL_MS,
+  daemonStatus,
   readAttempts,
   readInstall,
   readUpdates,

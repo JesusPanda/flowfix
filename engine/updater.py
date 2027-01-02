@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.request
@@ -17,7 +18,12 @@ from typing import Any, Dict, List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_REPO = os.environ.get("FLOWFIX_RELEASE_REPO", "JesusPanda/flowfix")
-CACHE_TTL_SECONDS = 6 * 3600
+# Clients ask every 6 hours, so this only spares GitHub when several of them ask at once.
+CACHE_TTL_SECONDS = 15 * 60
+CHECK_INTERVAL_SECONDS = 6 * 3600
+
+# The same on every computer, because the extension's manifest pins its key.
+CHROME_EXTENSION_ID = "edoihophemphcpaplfnflimocdnfmjom"
 
 _SEMVER_RE = re.compile(r"(\d+)(?:\.(\d+))?(?:\.(\d+))?")
 
@@ -108,6 +114,65 @@ def _download_release_asset(repo: str, tag: str, asset_name: str, dst_path: Path
     raise RuntimeError(f"Failed to download {asset_name} from {repo}@{tag}")
 
 
+def _browser_data_dirs() -> List[Path]:
+    """Where Chrome and its relatives keep their profiles."""
+    home = Path.home()
+    if sys.platform == "darwin":
+        base = home / "Library" / "Application Support"
+        names = ["Google/Chrome", "Google/Chrome Beta", "Google/Chrome Dev", "Google/Chrome Canary", "Chromium", "Microsoft Edge", "BraveSoftware/Brave-Browser", "Vivaldi", "Arc/User Data"]
+    elif sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or home / "AppData" / "Local")
+        names = [f"{n}/User Data" for n in ("Google/Chrome", "Google/Chrome Beta", "Google/Chrome Dev", "Google/Chrome SxS", "Chromium", "Microsoft/Edge", "BraveSoftware/Brave-Browser", "Vivaldi")]
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+        names = ["google-chrome", "google-chrome-beta", "google-chrome-unstable", "chromium", "microsoft-edge", "BraveSoftware/Brave-Browser", "vivaldi"]
+    return [base / n for n in names]
+
+
+def _holds_flowfix(folder: Path, key: Optional[str]) -> bool:
+    try:
+        manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8-sig"))
+    except PermissionError:
+        # macOS guards Downloads, Documents and Desktop. Writing will fail as well, and that tells the user why.
+        return True
+    except (OSError, ValueError):
+        return False
+    return bool(key) and isinstance(manifest, dict) and manifest.get("key") == key
+
+
+def find_loaded_extension_dirs(key: Optional[str], data_dirs: Optional[List[Path]] = None) -> List[Path]:
+    """The folders FlowFix was loaded from with "Load unpacked". Browsers note them in their profiles.
+
+    Only reads FlowFix's own entry, and only returns folders that hold FlowFix, recognized by the key in its manifest.
+    """
+    found: List[Path] = []
+    for data_dir in _browser_data_dirs() if data_dirs is None else data_dirs:
+        for name in ("Secure Preferences", "Preferences"):
+            for prefs in sorted(data_dir.glob(f"*/{name}")):
+                try:
+                    settings = json.loads(prefs.read_text(encoding="utf-8"))["extensions"]["settings"]
+                    folder = Path(settings[CHROME_EXTENSION_ID]["path"])
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+                if folder.is_absolute() and folder not in found and _holds_flowfix(folder, key):
+                    found.append(folder)
+    return found
+
+
+def _replace_files(source: Path, target: Path) -> None:
+    """Swap in new files one by one, the manifest last. Interrupted, the old version stays and can be updated again."""
+    files = sorted((f for f in source.rglob("*") if f.is_file()), key=lambda f: f.name == "manifest.json")
+    for file in files:
+        dst = target / file.relative_to(source)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_name(dst.name + ".new")
+        try:
+            shutil.copyfile(file, tmp)
+            os.replace(tmp, dst)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
 class UpdateManager:
     """Manages independent UI (`v*`) and Model (`models-v*`) update checks and installs."""
 
@@ -116,6 +181,10 @@ class UpdateManager:
         self.root_dir = root_dir
         self._cached_at: float = 0.0
         self._cached_releases: List[Dict[str, Any]] = []
+
+    @property
+    def cached_releases(self) -> List[Dict[str, Any]]:
+        return self._cached_releases
 
     def _get_releases(self, force: bool = False) -> List[Dict[str, Any]]:
         now = time.time()
@@ -231,7 +300,7 @@ class UpdateManager:
 
     def fetch_obsidian_ui_bundle(self, tag: Optional[str] = None) -> Dict[str, Any]:
         """Download main.js, manifest.json, styles.css from latest UI release (never touches models!)."""
-        releases = self._get_releases(force=True)
+        releases = self._get_releases()  # The list the client was just shown
         ui_rel = self._latest_for_prefix(releases, "v") if not tag else next(
             (r for r in releases if r.get("tag_name") == tag), None
         )
@@ -258,8 +327,8 @@ class UpdateManager:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
     def install_chrome_ui_bundle(self, tag: Optional[str] = None, chrome_dist_dir: Optional[Path] = None) -> Dict[str, Any]:
-        """Download & extract flowfix-chrome-extension.zip into chrome-extension/dist (never touches models!)."""
-        releases = self._get_releases(force=True)
+        """Put the newest extension into the folder each browser loaded it from, or else into chrome-extension/dist."""
+        releases = self._get_releases()  # The list the client was just shown
         ui_rel = self._latest_for_prefix(releases, "v") if not tag else next(
             (r for r in releases if r.get("tag_name") == tag), None
         )
@@ -267,7 +336,6 @@ class UpdateManager:
             raise RuntimeError("No UI release (v*) found on GitHub")
         rel_tag = ui_rel["tag_name"]
 
-        dist_dir = chrome_dist_dir or (self.root_dir / "chrome-extension" / "dist")
         tmp_dir = Path(tempfile.mkdtemp(prefix="flowfix_chr_upd_"))
         try:
             zpath = tmp_dir / "flowfix-chrome-extension.zip"
@@ -284,19 +352,17 @@ class UpdateManager:
                 raise RuntimeError("Downloaded Chrome extension zip missing manifest.json")
             manifest = json.loads((stage_dir / "manifest.json").read_text(encoding="utf-8"))
 
-            dist_dir.mkdir(parents=True, exist_ok=True)
-            # Replace contents cleanly
-            for item in dist_dir.iterdir():
-                if item.is_dir():
-                    shutil.rmtree(item)
-                else:
-                    item.unlink()
-            for item in stage_dir.iterdir():
-                dst = dist_dir / item.name
-                if item.is_dir():
-                    shutil.copytree(item, dst)
-                else:
-                    shutil.copy2(item, dst)
+            fallback = chrome_dist_dir or (self.root_dir / "chrome-extension" / "dist")
+            targets = find_loaded_extension_dirs(manifest.get("key")) if chrome_dist_dir is None else []
+            failed: List[str] = []
+            for target in targets or [fallback]:
+                try:
+                    _replace_files(stage_dir, target)
+                except OSError as exc:
+                    failed.append(f"could not write to {target} ({exc.strerror or exc})")
+            if failed:
+                hint = " Allow Python under System Settings > Privacy & Security > Files and Folders, or move the folder." if sys.platform == "darwin" else ""
+                raise RuntimeError("; ".join(failed) + "." + hint)
 
             return {
                 "ok": True,
@@ -304,7 +370,7 @@ class UpdateManager:
                 "tag": rel_tag,
                 "version": str(manifest.get("version", rel_tag.lstrip("v"))),
                 "reload_required": True,
-                "dist_dir": str(dist_dir),
+                "dist_dir": str((targets or [fallback])[0]),
             }
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
