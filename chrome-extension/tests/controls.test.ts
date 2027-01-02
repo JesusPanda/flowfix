@@ -265,6 +265,38 @@ describe("Backspace", () => {
   });
 });
 
+describe("with learning switched off", () => {
+  it("still takes a fix back, but remembers and reports nothing", async () => {
+    const { el, daemon, rejected, memory } = mount(AREA, { learnFromEdits: false });
+    await type("so teh ");
+    await tick(200);
+    backspace();
+    await tick(10);
+    expect(value(el)).toBe("so teh ");
+    await type("cat ");
+    await tick(500);
+    expect(value(el)).toBe("so teh cat ");
+    expect(rejected).toEqual([{ typed: "teh", newWord: false }]);
+    expect(memory.blocksWord("teh")).toBe(false);
+    await type("teh ");
+    await tick(10);
+    expect(value(el)).toBe("so teh cat the ");
+    expect(daemon.sent).toEqual([]);
+  });
+
+  it("does not report a typo repaired by hand", async () => {
+    const { daemon } = mount(AREA, { learnFromEdits: false });
+    await type("becuase ");
+    for (let i = 0; i < 5; i++) {
+      backspace();
+      await tick(30);
+    }
+    await type("ause ");
+    await tick(10);
+    expect(daemon.sent).toEqual([]);
+  });
+});
+
 describe("learning from corrections by hand", () => {
   async function retype(first: string, deletes: number, second: string) {
     const rig = mount(AREA);

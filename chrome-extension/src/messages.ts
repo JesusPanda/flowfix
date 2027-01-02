@@ -1,5 +1,5 @@
 import type { Settings } from "./config";
-import type { BatchRequest, Channel, CorrectRequest, Feedback, HealthResponse, ModelTier } from "./shared";
+import type { BatchRequest, Channel, CorrectRequest, Feedback, Forget, ForgetOutcome, HealthResponse, ModelTier } from "./shared";
 
 /** `blocked`: the daemon runs but refuses this extension's Origin. */
 export type DaemonState = "connecting" | "online" | "loading" | "offline" | "blocked";
@@ -17,6 +17,8 @@ export type PageMessage =
 export type PopupMessage =
   | { type: "status"; recheck?: boolean }
   | { type: "update-settings"; patch: Partial<Settings> }
+  /** Let these words be fixed again, or drop everything learned. Answered with `Forgotten`. */
+  | { type: "forget"; what: Forget["forget"] }
   /** Answered with `ModelsResponse | null`. */
   | { type: "models" }
   /** Answered with `SelectOutcome`. The popup follows a long switch itself, because Chrome may stop the worker. */
@@ -25,6 +27,11 @@ export type PopupMessage =
   | { type: "get-updates"; force: boolean }
   /** Answered with `InstallOutcome`, unless it was the UI: then the extension restarts. */
   | { type: "install-update"; channel: Channel };
+
+export interface Forgotten {
+  settings: Settings;
+  outcome: ForgetOutcome;
+}
 
 export interface CorrectionReply {
   reply: unknown;

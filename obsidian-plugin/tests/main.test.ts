@@ -18,10 +18,11 @@ it("loads, reports offline, connects, syncs, fixes and saves a rejection", async
   expect(plugin.status.textContent).toBe("FlowFix");
   expect(plugin.status.querySelector(".flowfix-dot")!.classList.contains("is-off")).toBe(true);
 
+  let canForget = true;
   stub.setResponder((url) => ({
     status: 200,
     json: url.endsWith("/health")
-      ? { status: "ok", model: "tiny", device: "cuda:0", vram_mb: 10, ready: true, version: "1" }
+      ? { status: "ok", model: "tiny", device: "cuda:0", vram_mb: 10, ready: true, version: "1", can_forget: canForget }
       : url.endsWith("/correct")
         ? { doc_version: JSON.parse(stub.requests.at(-1)!.body!).doc_version, action: "replace", replacement: "the", confidence: 0.99, reason: "non_word:x", latency_ms: 1 }
         : { ok: true, results: [] },
@@ -48,6 +49,29 @@ it("loads, reports offline, connects, syncs, fixes and saves a rejection", async
   expect(view.state.doc.toString()).toBe("teh ");
   await vi.waitFor(() => expect((plugin.stored as any).rejectedWords).toEqual(["teh"]));
   expect(plugin.status.ariaLabel).toContain("0 fixes");
+
+  // Taking a word off the list must reach the daemon, which keeps its own copy.
+  const sent = () => stub.requests.filter((r) => r.url.endsWith("/feedback")).map((r) => JSON.parse(r.body!));
+  const list = plugin.tabs[0].getSettingDefinitions().find((d: any) => d.heading === "Words you kept");
+  list.onDelete(0);
+  await vi.waitFor(() => expect(sent().at(-1)).toEqual({ forget: ["teh"] }));
+  expect((plugin.stored as any).rejectedWords).toEqual([]);
+
+  plugin.settings.rejectedWords = ["hsrd", "itts"];
+  const row = new stub.Setting();
+  plugin.tabs[0].getSettingDefinitions().find((d: any) => d.name === "Forget everything").render(row);
+  row.buttonEl.click();
+  expect(row.buttonEl.textContent).toBe("Press again to forget");
+  expect(plugin.settings.rejectedWords).toHaveLength(2);
+  row.buttonEl.click();
+  await vi.waitFor(() => expect(sent().at(-1)).toEqual({ forget: "all" }));
+  await vi.waitFor(() => expect(stub.notices.at(-1)).toContain("forgot everything"));
+  expect((plugin.stored as any).rejectedWords).toEqual([]);
+
+  canForget = false;
+  await plugin.client.reconnect();
+  await plugin.forget("all");
+  expect(stub.notices.at(-1)).toContain("older version");
 
   plugin.commands["toggle"].callback();
   await vi.waitFor(() => expect(plugin.status.ariaLabel).toContain("FlowFix: off"));

@@ -69,10 +69,13 @@
         <label class="stack"
           ><span>Words to ignore</span><textarea id="ignoreList" rows="2" spellcheck="false" placeholder="One per line, or separated by commas"></textarea>
         </label>
+        <label class="row"><span>Learn from my undos and corrections</span><input type="checkbox" role="switch" id="learnFromEdits" /></label>
         <div id="kept" hidden>
           <p>Words you kept by undoing a fix</p>
           <ul id="keptWords"></ul>
         </div>
+        <button id="forgetAll" class="link" title="Clears the kept words and everything the daemon learned from your edits, here and in Obsidian. Words to ignore stay.">Forget everything learned</button>
+        <p id="forgetNote" class="note" role="status" hidden></p>
       </section>
 
       <section>

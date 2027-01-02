@@ -1,6 +1,6 @@
 import { DaemonClient, type SessionStore } from "./client";
 import { normalizeSettings, type Settings } from "./config";
-import type { PageMessage, PopupMessage, Status } from "./messages";
+import type { Forgotten, PageMessage, PopupMessage, Status } from "./messages";
 import { CHECK_INTERVAL_MS, parseWordList, readAttempts, UpdateController } from "./shared";
 
 const VOCAB_DEBOUNCE_MS = 2000;
@@ -97,7 +97,8 @@ export function startBackground(api: typeof chrome, fetcher: typeof fetch): Daem
       case "correct-batch":
         return client.correction("/correct-batch", message.request);
       case "feedback":
-        return client.feedback(message.item);
+        // A page may add to what was learned, but only the popup may wipe it.
+        return "forget" in message.item ? null : client.feedback(message.item);
       case "fixed":
         return addToCount(message.count);
       case "rejected": {
@@ -116,6 +117,16 @@ export function startBackground(api: typeof chrome, fetcher: typeof fetch): Daem
         vocabTimer = setTimeout(() => void client.check(), VOCAB_DEBOUNCE_MS);
       }
       return settings;
+    }
+    if (message.type === "forget") {
+      const { what } = message;
+      const settings = await changeSettings((s) => ({
+        rejectedWords: what === "all" ? [] : s.rejectedWords.filter((word) => !what.includes(word)),
+      }));
+      // Open pages also remember undone fixes that are not on any list. This tells them to forget those.
+      if (what === "all") await api.storage.local.set({ forgottenAt: Date.now() });
+      const forgotten: Forgotten = { settings, outcome: await client.forget(what) };
+      return forgotten;
     }
     if (message.type === "models") return client.getModels();
     if (message.type === "select-model") return client.selectModel(message.tier, message.deleteOthers);

@@ -77,7 +77,9 @@ async function start(): Promise<void> {
   const controller = new Controller(host, () => settings.enabled && isSiteOn(settings, site));
 
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== "local" || !changes.settings) return;
+    if (area !== "local") return;
+    if (changes.forgottenAt) memory.clear();
+    if (!changes.settings) return;
     apply(changes.settings.newValue);
     controller.refresh();
   });

@@ -260,7 +260,8 @@ export class FieldSession {
   private onRetyped(pair: LearnedPair): void {
     // Allow non-word fixes if the retyped word is still misspelled, but never swap a valid real word.
     this.markRetyped(pair);
-    if (!this.host.settings.enabled || !isLearnable(pair.before, pair.after)) return;
+    const { enabled, learnFromEdits } = this.host.settings;
+    if (!enabled || !learnFromEdits || !isLearnable(pair.before, pair.after)) return;
     const line = this.doc.lineAt(pair.from);
     const inline = inlineProtectedRanges(line.text);
     if (lineContext(this.doc, line.number).protected || overlaps(inline, pair.from - line.from, pair.to - line.from)) return;
@@ -529,6 +530,10 @@ export class FieldSession {
 
   private reject(fix: Fix, range: TextRange): void {
     this.settle(range);
+    if (!this.host.settings.learnFromEdits) {
+      this.host.onRejected(this.field, fix, false);
+      return;
+    }
     const isNew = this.host.memory.reject(fix.original, fix.replacement, fix.errorType);
     this.host.onRejected(this.field, fix, isNew);
     this.host.daemon.feedback({

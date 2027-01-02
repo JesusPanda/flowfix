@@ -13,6 +13,7 @@ import { DaemonClient, type Transport } from "./client";
 import { normalizeSettings, parseWordList, type FlowFixSettings } from "./config";
 import { createFlowFixEditor } from "./editor";
 import { Memory } from "./memory";
+import { forgetProblem } from "./protocol";
 import { reloadPlugin, writePluginFiles } from "./self-update";
 import { FlowFixSettingTab } from "./settings";
 import { UpdateController, type InstallOutcome } from "./updates";
@@ -148,6 +149,16 @@ export default class FlowFixPlugin extends Plugin {
     this.applySettings();
     this.renderStatus();
     await this.saveData(this.settings);
+  }
+
+  /** Let FlowFix fix these words again, or drop everything it learned from the user's edits. */
+  async forget(what: "all" | string[]): Promise<void> {
+    if (what === "all") this.memory.clear();
+    this.settings.rejectedWords = what === "all" ? [] : this.settings.rejectedWords.filter((word) => !what.includes(word));
+    await this.saveSettings();
+    const problem = forgetProblem(await this.client.forget(what));
+    if (problem) new Notice(`FlowFix: ${problem}`);
+    else if (what === "all") new Notice("FlowFix forgot everything it learned from your edits");
   }
 
   /** One line for the settings tab and the connection notice. */

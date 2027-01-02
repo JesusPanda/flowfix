@@ -1,9 +1,11 @@
 import { DEFAULT_SETTINGS, isSiteOn, normalizeSettings, siteToggle, type Settings } from "./config";
-import type { PopupMessage, Status } from "./messages";
+import type { Forgotten, PopupMessage, Status } from "./messages";
 import {
+  forgetProblem,
   ModelSwitcher,
   TIERS,
   UpdateController,
+  type Forget,
   type InstallOutcome,
   type ModelsResponse,
   type ModelTier,
@@ -14,9 +16,11 @@ import {
 const $ = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
 const send = <T>(message: PopupMessage): Promise<T | null> => chrome.runtime.sendMessage(message);
 
-const TOGGLES = ["enabled", "fixNonWords", "fixRealWords", "protectProperNames", "fixObviousNameTypos", "highlightFixes", "autoUpdateUI", "autoUpdateModel"] as const;
+const TOGGLES = ["enabled", "fixNonWords", "fixRealWords", "protectProperNames", "fixObviousNameTypos", "learnFromEdits", "highlightFixes", "autoUpdateUI", "autoUpdateModel"] as const;
 const SLIDERS = ["nonWordThreshold", "realWordThreshold", "properNameThreshold", "delayedWords"] as const;
 const POLL_MS = 2000;
+/** How long a second press still confirms. */
+const CONFIRM_MS = 4000;
 
 let settings: Settings = DEFAULT_SETTINGS;
 /** null on pages extensions cannot run on, such as the settings of Chrome itself. */
@@ -71,6 +75,38 @@ async function save(patch: Partial<Settings>): Promise<void> {
   render();
 }
 
+/** There is no way back from forgetting everything, so that takes a second press. */
+let confirmTimer: ReturnType<typeof setTimeout> | undefined;
+
+function pressForgetAll(): void {
+  const armed = confirmTimer !== undefined;
+  clearTimeout(confirmTimer);
+  confirmTimer = armed ? undefined : setTimeout(resetForgetAll, CONFIRM_MS);
+  if (!armed) $("forgetAll").textContent = "Press again to forget everything";
+  else {
+    resetForgetAll();
+    void forget("all");
+  }
+}
+
+function resetForgetAll(): void {
+  confirmTimer = undefined;
+  $("forgetAll").textContent = "Forget everything learned";
+}
+
+async function forget(what: Forget["forget"]): Promise<void> {
+  // Settings that are still being saved would bring the words back.
+  await saved;
+  const reply = await send<Forgotten>({ type: "forget", what });
+  settings = reply?.settings ?? settings;
+  render();
+  const problem = reply ? forgetProblem(reply.outcome) : "That did not work. Try again.";
+  const note = $("forgetNote");
+  note.textContent = problem ?? (what === "all" ? "Everything learned was forgotten." : "");
+  note.hidden = !note.textContent;
+  note.classList.toggle("error", problem !== null);
+}
+
 function render(): void {
   for (const key of TOGGLES) $<HTMLInputElement>(key).checked = settings[key];
   for (const key of SLIDERS) {
@@ -96,7 +132,7 @@ function render(): void {
       const button = document.createElement("button");
       button.textContent = "×";
       button.ariaLabel = `Allow fixes for ${word} again`;
-      button.addEventListener("click", () => void update({ rejectedWords: settings.rejectedWords.filter((w) => w !== word) }));
+      button.addEventListener("click", () => void forget([word]));
       item.append(word, button);
       return item;
     }),
@@ -196,6 +232,7 @@ async function start(): Promise<void> {
   $("siteMode").addEventListener("change", (e) => void update({ siteMode: (e.target as HTMLSelectElement).value as Settings["siteMode"] }));
   // Closing the popup does not fire `change`, so save while typing.
   $("ignoreList").addEventListener("input", (e) => void update({ ignoreList: (e.target as HTMLTextAreaElement).value }));
+  $("forgetAll").addEventListener("click", pressForgetAll);
   $("modelTier").addEventListener("change", (e) => models.pick((e.target as HTMLSelectElement).value as ModelTier));
   $("switchModel").addEventListener("click", () => void models.apply());
   for (const key of ["autoUpdateUI", "autoUpdateModel"] as const) {

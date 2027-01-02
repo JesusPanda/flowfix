@@ -60,7 +60,8 @@ Must answer immediately, including while the model loads.
   "ready": true,
   "version": "0.1.0",
   "protocol": 1,
-  "instance_id": "b1f0c7"
+  "instance_id": "b1f0c7",
+  "can_forget": true
 }
 ```
 
@@ -68,6 +69,7 @@ Must answer immediately, including while the model loads.
 - `vram_mb`: number, or `null` on CPU.
 - `protocol` (optional): this document's major version, `1`.
 - `instance_id` (optional, recommended): random per process start. The plugin re-sends the vocabulary when it changes.
+- `can_forget` (optional): true if `/feedback` accepts the "forget" shape of section 5. Older daemons lack it.
 
 The plugin polls every 30 s while online. While offline it backs off from 2 s to 30 s.
 
@@ -181,7 +183,7 @@ accepted results are applied together in a single edit, so they must make sense 
 
 ## 5. `POST /feedback`
 
-Two body shapes, told apart by their fields. Apply the change in memory before replying, then persist it.
+Three body shapes, told apart by their fields. Apply the change in memory before replying, then persist it.
 
 **Rejection:** the user undid a fix with Backspace, Ctrl+Z, the command or the tooltip.
 
@@ -209,7 +211,17 @@ The split matters. Allowlisting `world` after one rejected fix would permanently
 - A single event may be a change of mind. Require two sightings before a personal pair can override a *real* word. One is
   enough to rank candidates for a non-word.
 
-Response to both: `{ "ok": true, "kind": "rejection" }` or `{ "ok": true, "kind": "self_correction" }`.
+**Forget:** the user takes back what was learned, for some words or altogether.
+
+```json
+{ "forget": ["hsrd"] }
+{ "forget": "all" }
+```
+
+- For words: remove them from the personal allowlist, and drop the rejected pairs they were `typed` in. Ignore case.
+- For `"all"`: also drop every self-correction. Vault terms and `custom` words are not learned, and stay.
+
+Response: `{ "ok": true, "kind": "rejection" }`, with `"self_correction"` or `"forget"` for the others.
 
 While offline the plugin queues up to 100 feedback items and sends them on reconnect. Delivery is at-least-once.
 
@@ -444,7 +456,10 @@ class SelfCorrection(BaseModel):
     typed_after_backspace: str
     typed_before_complete: bool = True
 
-Feedback = Rejection | SelfCorrection      # required fields are disjoint, so Pydantic picks correctly
+class Forget(BaseModel):
+    forget: Literal["all"] | list[str]
+
+Feedback = Rejection | SelfCorrection | Forget      # required fields are disjoint, so Pydantic picks correctly
 
 class VaultVocab(BaseModel):
     vault: str

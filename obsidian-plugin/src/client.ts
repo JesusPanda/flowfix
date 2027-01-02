@@ -6,6 +6,8 @@ import type {
   CorrectRequest,
   CorrectResponse,
   Feedback,
+  Forget,
+  ForgetOutcome,
   HealthResponse,
   InstallTarget,
   ModelsResponse,
@@ -47,7 +49,7 @@ export class DaemonClient implements Daemon, ModelsApi {
   private inFlight = 0;
   private backoff = MIN_BACKOFF_MS;
   private pollTimer: ReturnType<typeof setTimeout> | undefined;
-  private queue: Feedback[] = [];
+  private queue: (Feedback | Forget)[] = [];
   private flushing = false;
   private stopped = false;
 
@@ -92,9 +94,20 @@ export class DaemonClient implements Daemon, ModelsApi {
   }
 
   feedback(item: Feedback): void {
+    void this.enqueue(item);
+  }
+
+  async forget(what: Forget["forget"]): Promise<ForgetOutcome> {
+    if (this.health && !this.health.can_forget) return "unsupported";
+    const item: Forget = { forget: what };
+    await this.enqueue(item);
+    return this.queue.includes(item) && !this.available ? "later" : "done";
+  }
+
+  private enqueue(item: Feedback | Forget): Promise<void> {
     this.queue.push(item);
     if (this.queue.length > MAX_QUEUED_FEEDBACK) this.queue.shift();
-    void this.flushFeedback();
+    return this.flushFeedback();
   }
 
   async syncVocab(vocab: VaultVocab): Promise<boolean> {

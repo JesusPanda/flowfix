@@ -13,7 +13,19 @@ export class Memory {
   }
 
   setRejectedWords(words: Iterable<string>): void {
-    this.words = new Set(Array.from(words, key));
+    const next = new Set(Array.from(words, key));
+    // A word taken off the list can be fixed again, including the way it was fixed before.
+    for (const pair of this.pairs) {
+      const typed = pair.split("\n")[0]!;
+      if (this.words.has(typed) && !next.has(typed)) this.pairs.delete(pair);
+    }
+    this.words = next;
+  }
+
+  /** Everything learned from undone fixes. The ignore list is a setting, and stays. */
+  clear(): void {
+    this.words.clear();
+    this.pairs.clear();
   }
 
   /**
