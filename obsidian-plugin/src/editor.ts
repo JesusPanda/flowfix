@@ -17,7 +17,7 @@ import {
 } from "./protocol";
 import { BackspaceLearner, isLearnable, TypingRun } from "./typing";
 import { extractSingle, extractTrailing, type GuardOptions, type Target } from "./window";
-import { isWordChar } from "./words";
+import { hasWord, isWordChar } from "./words";
 
 export interface Daemon {
   readonly available: boolean;
@@ -58,8 +58,8 @@ class FlowFixView {
   private settled: Range[] = [];
   /** Words the user backspaced and retyped: still fix if misspelled, leave alone if valid. */
   private retyped: Range[] = [];
-  /** Fixes that Backspace would undo right now, in document order. */
-  private armed: number[] = [];
+  /** The fix that Backspace would undo right now. Only ever the word right before the cursor. */
+  private armed: number | null = null;
   private armedAt = 0;
   private nextFixId = 1;
   private generation = 0;
@@ -94,7 +94,7 @@ class FlowFixView {
   private onSelection(tr: Transaction): void {
     const { main } = tr.newSelection;
     if (tr.newSelection.eq(tr.startState.selection)) return;
-    this.armed = [];
+    this.armed = null;
     if (!main.empty || tr.newSelection.ranges.length > 1 || main.head !== this.run.to) {
       this.run.reset();
       this.learner.cancel();
@@ -121,7 +121,7 @@ class FlowFixView {
       for (const c of changes) this.run.replaceOwn(c.at, c.at + (c.to - c.from), c.text.length);
       return;
     }
-    this.armed = [];
+    this.armed = null;
 
     if (tr.isUserEvent("undo") || tr.isUserEvent("redo")) {
       if (tr.isUserEvent("undo")) this.detectUndoneFixes(tr);
@@ -387,10 +387,14 @@ class FlowFixView {
       // Its own history step, so Ctrl+Z takes back the fix and not the sentence around it.
       annotations: [ownChange.of(true), isolateHistory.of("full"), Transaction.userEvent.of("flowfix.fix")],
     });
-    this.armed = fixes.map((f) => f.id);
+    // With another word typed since, Backspace is about that word, not about the fix before it.
+    const last = fixes[fixes.length - 1]!;
+    const { doc, selection } = this.view.state;
+    const behind = selection.main.head >= last.to ? doc.sliceString(last.to, selection.main.head) : null;
+    this.armed = behind !== null && !hasWord(behind) ? last.id : null;
     this.armedAt = performance.now();
     this.host.onFixed(fixes.length);
-    if (this.host.settings.highlightFixes) this.fadeLater(this.armed);
+    if (this.host.settings.highlightFixes) this.fadeLater(fixes.map((f) => f.id));
   }
 
   /** The replacement text if this decision clears every bar the user has set, otherwise null. */
@@ -430,12 +434,9 @@ class FlowFixView {
     const { state } = this.view;
     const { main } = state.selection;
     const age = performance.now() - this.armedAt;
-    if (!this.armed.length || !main.empty || age < REACTION_MS || age > UNDO_WINDOW_MS) return false;
-    // Mid-word, Backspace is almost certainly about the letter just typed.
-    if (isWordChar(state.doc.sliceString(main.head - 1, main.head))) return false;
-    const fix = state.field(fixField).find((f) => f.id === this.armed[this.armed.length - 1]);
+    if (this.armed === null || !main.empty || age < REACTION_MS || age > UNDO_WINDOW_MS) return false;
+    const fix = state.field(fixField).find((f) => f.id === this.armed);
     if (!fix) return false;
-    this.armed.pop();
     this.revert(fix);
     return true;
   }
@@ -447,13 +448,12 @@ class FlowFixView {
   }
 
   revert(fix: Fix): void {
-    const remaining = this.armed.filter((id) => id !== fix.id);
+    if (this.armed === fix.id) this.armed = null;
     this.view.dispatch({
       changes: { from: fix.from, to: fix.to, insert: fix.original },
       effects: removeFix.of(fix.id),
       annotations: [ownChange.of(true), isolateHistory.of("full"), Transaction.userEvent.of("flowfix.revert")],
     });
-    this.armed = remaining;
     this.reject(fix, { from: fix.from, to: fix.from + fix.original.length });
   }
 

@@ -22,7 +22,7 @@ After a new build, press the reload arrow on the FlowFix card in `chrome://exten
 ## What it does
 
 - **Space, comma or similar:** checks the word you finished, and the one to three words before it now that something follows them.
-- **Backspace within 8 seconds of a fix:** takes the fix back and remembers it. **Ctrl+Z** works too, with the limits below.
+- **Backspace within 8 seconds of a fix:** takes the fix back and remembers it, unless you have typed another word since. **Ctrl+Z** works too, with the limits below.
 - **Retyping a word by hand:** a likely typo repair is reported to the daemon so it can learn from it.
 - **Learn from my undos and corrections:** turn this off in the popup and neither of the above is remembered. Backspace still takes a fix back.
 - **Forget everything learned:** clears the words you kept and what the daemon learned. The × next to a word does it for that word.

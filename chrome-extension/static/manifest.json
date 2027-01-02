@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwJq8TLjyUn2wC3ceBkO56aMezWMxH8kIjROK9+ye0rsDhLBFHA3Npq0V33zOIRlDD5dM+4VURR9LOrlbvFWyg+cizzOHHDlGmYiyiHAKNglx49YAC/P3Ef/iDEJ14MAXJh8RdzIhz2JMoIVV14w40a1uI6SWY04dZnypRVDf030Q+QuN1DNr1LEU9n57ZRjksDAEGHuctzK+ZS3bpMCrzqRMopR+LTxYWnFr8HZEzaixhcvmQEkQMLMO7hp0XKHWZ5J5BhfP2Ji1MHkpdxCNARtTQ7ZmscLgWCzo9kbi0WoF6pSSk1ZLRhhOVrON4IVUCSN91tECvvqNtfOCezUuLQIDAQAB",
   "name": "FlowFix",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Fixes typos and wrong words as you type, using a model on your own computer.",
   "minimum_chrome_version": "120",
   "permissions": [

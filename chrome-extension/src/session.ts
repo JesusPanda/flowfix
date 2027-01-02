@@ -6,6 +6,7 @@ import {
   errorTypeOf,
   extractSingle,
   extractTrailing,
+  hasWord,
   inlineProtectedRanges,
   isLearnable,
   isWordChar,
@@ -99,8 +100,8 @@ export class FieldSession {
   /** Words the user backspaced and retyped: still fix if misspelled, leave alone if valid. */
   private retyped: TextRange[] = [];
   private fixes: Fix[] = [];
-  /** Fixes that Backspace would undo right now, in document order. */
-  private armed: number[] = [];
+  /** The fix that Backspace would undo right now. Only ever the word right before the cursor. */
+  private armed: number | null = null;
   private armedAt = 0;
   private nextFixId = 1;
   private generation = 0;
@@ -127,7 +128,7 @@ export class FieldSession {
 
   blur(): void {
     this.focused = this.composing = false;
-    this.armed = [];
+    this.armed = null;
     this.intent = null;
     this.run.reset();
     this.learner.cancel();
@@ -173,7 +174,7 @@ export class FieldSession {
 
   private moveCursor(cursor: number | null): void {
     this.cursor = cursor;
-    this.armed = [];
+    this.armed = null;
     if (cursor === null || cursor !== this.run.to) {
       this.run.reset();
       this.learner.cancel();
@@ -199,7 +200,7 @@ export class FieldSession {
   private onChange(before: Text, change: Change, intent: Intent | null): void {
     const fixesBefore = this.fixes;
     this.follow(change);
-    this.armed = [];
+    this.armed = null;
 
     if (intent?.type === "historyUndo" || intent?.type === "historyRedo") {
       if (intent.type === "historyUndo") this.detectUndoneFixes(fixesBefore, change);
@@ -450,7 +451,10 @@ export class FieldSession {
     const edits = accepted.map(({ target, text }) => ({ from: target.from, to: target.to, text }));
     if (!(await this.edit(edits, cursor))) return;
     this.fixes = [...this.fixes, ...fixes].slice(-MAX_FIXES);
-    this.armed = fixes.map((f) => f.id);
+    // With another word typed since, Backspace is about that word, not about the fix before it.
+    const last = fixes[fixes.length - 1]!;
+    const caret = this.cursor ?? -1;
+    this.armed = caret >= last.to && !hasWord(this.doc.sliceString(last.to, caret)) ? last.id : null;
     this.armedAt = performance.now();
     this.host.onFixed(this.field, fixes);
   }
@@ -511,20 +515,17 @@ export class FieldSession {
     if (this.busy) return true;
     this.selectionChanged();
     const age = performance.now() - this.armedAt;
-    if (!this.armed.length || this.cursor === null || age < REACTION_MS || age > UNDO_WINDOW_MS) return false;
-    // Mid-word, Backspace is almost certainly about the letter just typed.
-    if (isWordChar(this.doc.sliceString(this.cursor - 1, this.cursor))) return false;
-    const fix = this.fixes.find((f) => f.id === this.armed[this.armed.length - 1]);
+    if (this.armed === null || this.cursor === null || age < REACTION_MS || age > UNDO_WINDOW_MS) return false;
+    const fix = this.fixes.find((f) => f.id === this.armed);
     if (!fix) return false;
     void this.revert(fix, this.cursor);
     return true;
   }
 
   private async revert(fix: Fix, cursor: number): Promise<void> {
-    const remaining = this.armed.filter((id) => id !== fix.id);
+    if (this.armed === fix.id) this.armed = null;
     if (!(await this.edit([{ from: fix.from, to: fix.to, text: fix.original }], cursor))) return;
     this.fixes = this.fixes.filter((f) => f.id !== fix.id);
-    this.armed = remaining;
     this.reject(fix, { from: fix.from, to: fix.from + fix.original.length });
   }
 

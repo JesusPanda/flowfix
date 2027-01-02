@@ -403,6 +403,43 @@ class EagerScorer(BaseContextScorer):
         return {c: 0.0 if c == target_word.lower() else 10.0 for c in candidates}
 
 
+class HesitantScorer(BaseContextScorer):
+    """Leans towards keeping the typo, as real scorers do once a word has many slips in it."""
+
+    is_joint_ranker = True
+
+    def __init__(self, scores: Dict[str, float]) -> None:
+        super().__init__("hesitant", "cpu")
+        self.scores = scores
+
+    def score_candidates(self, text_before, target_word, text_after, candidates) -> Dict[str, float]:
+        return {c: -17.0 if c == target_word.lower() else self.scores.get(c, -28.0) for c in candidates}
+
+
+def test_mangled_long_words() -> None:
+    def fix(word: str, **scores: float) -> str:
+        engine = FlowFixEngine(HesitantScorer(scores), candidates=GENERATOR)
+        return engine.correct_word("there was a big ", word, " between us", mode="delayed").replacement
+
+    assert fix("missundestedating", misunderstanding=-20.0) == "misunderstanding"
+    # Three letters shorter than what was meant, which the search used to miss
+    assert "unfortunately" in [c.word for c in GENERATOR.generate("unfortunly")[1]]
+
+    # Left alone: a runner-up nearly as good, a model that is sure, a short word, another ending on a known word
+    assert fix("missundestedating", misunderstanding=-20.0, misunderstandings=-22.0) == "missundestedating"
+    assert fix("missundestedating", misunderstanding=-22.0) == "missundestedating"
+    assert fix("resrch", research=-19.0) == "resrch"
+    assert fix("cytogeneticx", cytogenetics=-19.0) == "cytogeneticx"
+
+
+def test_rare_real_words_are_known_but_never_suggested() -> None:
+    for word in ("storylines", "Storylines", "storyline's", "bandmates"):
+        assert GENERATOR.is_known_word(word), word
+    for typo in ("accidently", "dependancy", "absorbant", "incase"):
+        assert not GENERATOR.is_known_word(typo), typo
+    assert "storylines" not in [c.word for c in GENERATOR.generate("storylinse")[1]]
+
+
 def test_italian_is_kept_from_the_english_model() -> None:
     engine = FlowFixEngine(EagerScorer("eager", "cpu"), candidates=GENERATOR)
 
